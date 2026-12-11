@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -216,6 +217,78 @@ def _parse_json_safe(raw):
         return None
 
 
+def cancel_codexhost_thread(thread_id, exe_path=None, runner=subprocess.run):
+    tid = (thread_id or "").strip()
+    if not tid:
+        return False, "empty thread id"
+    exe = find_codexhost_exe(exe_path)
+    if not exe:
+        return False, "codexhost executable not found"
+    try:
+        res = runner(
+            [exe, "thread", "cancel", tid, "--format", "json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+        if res.returncode == 0:
+            return True, f"cancelled thread {tid}"
+        detail = (res.stderr or res.stdout or "").strip()
+        return False, status_reporter.clean(detail)[:150] or f"rc={res.returncode}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def answer_codexhost_interaction(
+    thread_id,
+    interaction_id,
+    answer_text="APPROVE",
+    exe_path=None,
+    runner=subprocess.run,
+):
+    tid = (thread_id or "").strip()
+    iid = (interaction_id or "").strip()
+    if not tid or not iid:
+        return False, "missing thread_id or interaction_id"
+    exe = find_codexhost_exe(exe_path)
+    if not exe:
+        return False, "codexhost executable not found"
+    payload = {"approved": True, "answer": status_reporter.clean(answer_text or "APPROVE")}
+    with tempfile.TemporaryDirectory(prefix="jarvis-ch-ans-") as tmp_dir:
+        ans_file = Path(tmp_dir) / "answers.json"
+        ans_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        try:
+            res = runner(
+                [
+                    exe,
+                    "thread",
+                    "answer",
+                    tid,
+                    "--interaction",
+                    iid,
+                    "--answers-file",
+                    str(ans_file),
+                    "--format",
+                    "json",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True, f"answered {tid}/{iid}"
+            detail = (res.stderr or res.stdout or "").strip()
+            return False, status_reporter.clean(detail)[:150] or f"rc={res.returncode}"
+        except Exception as exc:
+            return False, str(exc)
+
+
 def dispatch_to_codexhost(
     task_prompt,
     workspace_path,
@@ -225,6 +298,8 @@ def dispatch_to_codexhost(
     timeout_sec=DEFAULT_TIMEOUT_SEC,
     runner=subprocess.run,
     svc=None,
+    on_thread_started=None,
+    on_thread_finished=None,
 ):
     if not is_bridge_enabled():
         raise CodexHostUnavailable("CodexHost bridge is disabled by ENABLE_CODEXHOST_BRIDGE")
@@ -315,18 +390,30 @@ def dispatch_to_codexhost(
         "--format",
         "json",
     ]
+    if on_thread_started is not None:
+        try:
+            on_thread_started(thread_id)
+        except Exception:
+            pass
     try:
-        wait_res = runner(
-            wait_cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec + 15,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise CodexHostError(f"codexhost thread wait timed out ({thread_id})") from exc
+        try:
+            wait_res = runner(
+                wait_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec + 15,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise CodexHostError(f"codexhost thread wait timed out ({thread_id})") from exc
+    finally:
+        if on_thread_finished is not None:
+            try:
+                on_thread_finished(thread_id)
+            except Exception:
+                pass
 
     if wait_res.returncode != 0:
         err_text = (wait_res.stderr or wait_res.stdout or "").strip()
