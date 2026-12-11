@@ -193,7 +193,8 @@ class TestStatusReporter(unittest.TestCase):
     def test_daemon_and_cli_modes(self):
         svc = FakeGoogleTasksService(["JARVIS_STATUS"])
         sleeps = []
-        with patch.object(status_reporter, "connect", return_value=svc), \
+        with patch.dict(os.environ, {"ENABLE_TELEGRAM_HUB": "false"}), \
+             patch.object(status_reporter, "connect", return_value=svc), \
              patch.object(status_reporter.time, "sleep", side_effect=sleeps.append):
             status_reporter.main(["ping", "--device", "PC-01", "--list", "JARVIS_STATUS"])
             status_reporter.main([

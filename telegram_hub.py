@@ -1,0 +1,988 @@
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import ssl
+import sys
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+
+import status_reporter
+
+
+ROOT = Path(__file__).resolve().parent
+DEFAULT_ROUTING_RULES_PATH = ROOT / "routing_rules.json"
+DEFAULT_API_BASE = "https://api.telegram.org"
+DEFAULT_HUB_DEVICE = "PC-01"
+TELEGRAM_MSG_LIMIT = 4000
+BOT_TOKEN_RE = re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b")
+
+BRACKET_DEVICE_AGENT_RE = re.compile(
+    r"^\[\s*(?P<device>PC-?\d+|ALL)\s*\|\s*(?P<agent>[^\]]+?)\s*\]\s*(?P<rest>.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+BRACKET_DEVICE_ONLY_RE = re.compile(
+    r"^\[\s*(?P<device>PC-?\d+|ALL)\s*\]\s*(?P<rest>.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+BRACKET_CODEXHOST_RE = re.compile(
+    r"^\[\s*CodexHost\s*\]\s*(?P<rest>.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+AT_DEVICE_RE = re.compile(
+    r"^@(?P<device>PC-?\d+|ALL)(?:\s*\|\s*(?P<agent>[A-Za-z\u4e00-\u9fff]+))?(?:[\s:：,，]+(?P<rest>.*))?$",
+    re.IGNORECASE | re.DOTALL,
+)
+AGENT_PREFIX_RE = re.compile(
+    r"^(?P<agent>ANTIGRAVITY|AGY|反重力|反重立|反重利|CODEXHOST|CODEX|GPT|PIPELINE)(?:\s*[:：]\s*|\s+)(?P<rest>.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+SLASH_CMD_RE = re.compile(r"^/(?P<cmd>[a-zA-Z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s+(?P<arg>.*))?$", re.DOTALL)
+
+DEFAULT_RULES = {
+    "version": 1,
+    "hub_listener_device": DEFAULT_HUB_DEVICE,
+    "devices": ["PC-01", "PC-02"],
+    "device_aliases": {
+        "PC01": "PC-01",
+        "PC-01": "PC-01",
+        "PC02": "PC-02",
+        "PC-02": "PC-02",
+        "ALL": "ALL",
+    },
+    "agent_aliases": {
+        "ANTIGRAVITY": "Antigravity",
+        "AGY": "Antigravity",
+        "反重力": "Antigravity",
+        "反重立": "Antigravity",
+        "反重利": "Antigravity",
+        "CODEX": "Codex",
+        "CODEXHOST": "CodexHost",
+        "GPT": "GPT",
+        "PIPELINE": "PIPELINE",
+    },
+    "rules": [
+        {
+            "id": "cad_bipv_3d",
+            "keywords": ["BIPV", "AutoCAD", "3D", "DXF", "SolidWorks"],
+            "device": "PC-01",
+            "agent": "Antigravity",
+        },
+        {
+            "id": "dev_ems_scripts",
+            "keywords": ["EMS", "架構", "測試", "腳本", "Python", "Git"],
+            "device": "PC-01",
+            "agent": "Codex",
+        },
+    ],
+    "default": {
+        "device": "PC-01",
+        "agent": "GPT",
+    },
+}
+
+
+class TelegramHubError(Exception):
+    """Raised when Telegram Bot API returns an error or invalid payload."""
+
+
+def redact_secrets(text):
+    safe = status_reporter.clean(text)
+    tok = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if tok:
+        safe = safe.replace(tok, "[REDACTED]")
+    return BOT_TOKEN_RE.sub("[REDACTED]", safe)
+
+
+def get_bot_token(token=None):
+    val = token if token is not None else os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    return str(val or "").strip()
+
+
+def get_chat_id(chat_id=None):
+    val = chat_id if chat_id is not None else os.environ.get("TELEGRAM_CHAT_ID", "")
+    return str(val or "").strip()
+
+
+def get_allowed_user_id(user_id=None):
+    val = user_id if user_id is not None else os.environ.get("TELEGRAM_ALLOWED_USER_ID", "")
+    return str(val or "").strip()
+
+
+def is_telegram_enabled(token=None, chat_id=None):
+    raw = os.environ.get("ENABLE_TELEGRAM_HUB", "false").strip().lower()
+    if raw in {"0", "false", "no", "off", "disabled", ""}:
+        return False
+    return bool(get_bot_token(token) and get_chat_id(chat_id))
+
+
+def load_routing_rules(path=None):
+    target = DEFAULT_ROUTING_RULES_PATH if path is None else Path(path)
+    if not target.is_file():
+        return json.loads(json.dumps(DEFAULT_RULES))
+    try:
+        data = json.loads(target.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            return json.loads(json.dumps(DEFAULT_RULES))
+        merged = json.loads(json.dumps(DEFAULT_RULES))
+        for key in ("version", "hub_listener_device", "devices", "device_aliases", "agent_aliases", "rules", "default"):
+            if key in data:
+                merged[key] = data[key]
+        return merged
+    except (OSError, ValueError, TypeError):
+        return json.loads(json.dumps(DEFAULT_RULES))
+
+
+def should_start_hub_listener(device_name=None, rules_path=None):
+    if not is_telegram_enabled():
+        return False
+    if not get_allowed_user_id():
+        return False
+    rules = load_routing_rules(rules_path)
+    hub_dev = str(rules.get("hub_listener_device") or DEFAULT_HUB_DEVICE).strip().upper()
+    local_dev = status_reporter.get_device_name(device_name).upper()
+    return local_dev == hub_dev
+
+
+def normalize_device(raw, rules=None):
+    cfg = rules or DEFAULT_RULES
+    aliases = cfg.get("device_aliases") or {}
+    key = str(raw or "").strip().upper()
+    if not key:
+        return str((cfg.get("default") or {}).get("device") or DEFAULT_HUB_DEVICE).strip().upper()
+    if key in aliases:
+        return str(aliases[key]).strip().upper()
+    m = re.fullmatch(r"PC-?(\d+)", key)
+    if m:
+        return f"PC-{m.group(1)}"
+    return key
+
+
+def normalize_agent(raw, rules=None):
+    cfg = rules or DEFAULT_RULES
+    aliases = cfg.get("agent_aliases") or {}
+    cleaned = unicodedata.normalize("NFKC", str(raw or "")).strip()
+    if not cleaned:
+        return str((cfg.get("default") or {}).get("agent") or "GPT").strip()
+    upper = cleaned.upper()
+    if upper in aliases:
+        return str(aliases[upper]).strip()
+    if cleaned in aliases:
+        return str(aliases[cleaned]).strip()
+    return cleaned
+
+
+def _match_keyword_rule(text, rules):
+    haystack = unicodedata.normalize("NFKC", text or "").casefold()
+    for rule in rules.get("rules") or []:
+        if not isinstance(rule, dict):
+            continue
+        for kw in rule.get("keywords") or []:
+            kw_norm = unicodedata.normalize("NFKC", str(kw)).strip()
+            if kw_norm and kw_norm.casefold() in haystack:
+                return rule, kw_norm
+    return None, None
+
+
+def _extract_leading_agent(text, rules):
+    m = AGENT_PREFIX_RE.match(text or "")
+    if not m:
+        return None, (text or "").strip()
+    return normalize_agent(m.group("agent"), rules), (m.group("rest") or "").strip()
+
+
+def route_message(text, rules=None, rules_path=None):
+    cfg = rules if rules is not None else load_routing_rules(rules_path)
+    normalized = unicodedata.normalize("NFKC", str(text or "")).strip()
+    default_cfg = cfg.get("default") or {}
+    default_device = normalize_device(default_cfg.get("device", DEFAULT_HUB_DEVICE), cfg)
+    default_agent = normalize_agent(default_cfg.get("agent", "GPT"), cfg)
+
+    device = None
+    agent = None
+    task_text = normalized
+    matched_rule = "default"
+    matched_keyword = None
+
+    # Priority 1: Explicit [PC-01 | Agent] prefix
+    m_ba = BRACKET_DEVICE_AGENT_RE.match(normalized)
+    if m_ba:
+        device = normalize_device(m_ba.group("device"), cfg)
+        agent = normalize_agent(m_ba.group("agent"), cfg)
+        task_text = (m_ba.group("rest") or "").strip()
+        matched_rule = "explicit_bracket"
+    else:
+        # Priority 2: Explicit [PC-01] or @PC01 prefix
+        m_bd = BRACKET_DEVICE_ONLY_RE.match(normalized)
+        m_at = AT_DEVICE_RE.match(normalized) if not m_bd else None
+        if m_bd:
+            device = normalize_device(m_bd.group("device"), cfg)
+            task_text = (m_bd.group("rest") or "").strip()
+            matched_rule = "explicit_device"
+        elif m_at:
+            device = normalize_device(m_at.group("device"), cfg)
+            if m_at.group("agent"):
+                agent = normalize_agent(m_at.group("agent"), cfg)
+                matched_rule = "explicit_mention_agent"
+            else:
+                matched_rule = "explicit_mention"
+            task_text = (m_at.group("rest") or "").strip()
+        elif BRACKET_CODEXHOST_RE.match(normalized):
+            m_ch = BRACKET_CODEXHOST_RE.match(normalized)
+            device = default_device
+            agent = "CodexHost"
+            task_text = (m_ch.group("rest") or "").strip()
+            matched_rule = "explicit_agent"
+
+    # Check if remaining task_text has an explicit leading agent prefix (e.g. "CODEX: ...")
+    if agent is None:
+        lead_agent, stripped = _extract_leading_agent(task_text, cfg)
+        if lead_agent is not None:
+            agent = lead_agent
+            task_text = stripped
+            if device is None:
+                matched_rule = "explicit_agent"
+
+    # Priority 3: Keyword auto-routing from routing_rules.json
+    if device is None or agent is None:
+        rule, kw = _match_keyword_rule(task_text or normalized, cfg)
+        if rule is not None:
+            if device is None:
+                device = normalize_device(rule.get("device"), cfg)
+            if agent is None:
+                agent = normalize_agent(rule.get("agent"), cfg)
+            matched_keyword = kw
+            if matched_rule == "default":
+                matched_rule = str(rule.get("id") or "keyword")
+
+    device = device or default_device
+    agent = agent or default_agent
+    task_text = task_text or normalized
+    inbox_title = f"[{device} | {agent}] {task_text}".strip()
+
+    return {
+        "device": device,
+        "agent": agent,
+        "task_text": task_text,
+        "matched_rule": matched_rule,
+        "matched_keyword": matched_keyword,
+        "inbox_title": inbox_title,
+    }
+
+
+def extract_update_context(update):
+    if not isinstance(update, dict):
+        return None
+    if isinstance(update.get("callback_query"), dict):
+        cb = update["callback_query"]
+        sender = cb.get("from") or {}
+        msg = cb.get("message") or {}
+        chat = msg.get("chat") or {}
+        return {
+            "kind": "callback_query",
+            "chat_id": chat.get("id"),
+            "user_id": sender.get("id"),
+            "is_bot": bool(sender.get("is_bot")),
+            "callback_id": cb.get("id"),
+            "data": str(cb.get("data") or "").strip(),
+            "message_id": msg.get("message_id"),
+            "username": sender.get("username") or sender.get("first_name") or "",
+        }
+    if isinstance(update.get("message"), dict):
+        msg = update["message"]
+        sender = msg.get("from") or {}
+        chat = msg.get("chat") or {}
+        text = msg.get("text")
+        if text is None:
+            text = msg.get("caption")
+        return {
+            "kind": "message",
+            "chat_id": chat.get("id"),
+            "user_id": sender.get("id"),
+            "is_bot": bool(sender.get("is_bot")),
+            "text": str(text or "").strip(),
+            "message_id": msg.get("message_id"),
+            "username": sender.get("username") or sender.get("first_name") or "",
+        }
+    return None
+
+
+def is_authorized_update(update, allowed_chat_id=None, allowed_user_id=None):
+    target_chat = get_chat_id(allowed_chat_id)
+    target_user = get_allowed_user_id(allowed_user_id)
+    if not target_chat or not target_user:
+        return False
+    ctx = extract_update_context(update)
+    if ctx is None or ctx["is_bot"]:
+        return False
+    if ctx["chat_id"] is None or ctx["user_id"] is None:
+        return False
+    return str(ctx["chat_id"]) == str(target_chat) and str(ctx["user_id"]) == str(target_user)
+
+
+def build_status_keyboard(include_pc02=True):
+    rows = [
+        [
+            {"text": "🔍 查詢進度", "callback_data": "status:refresh"},
+            {"text": "🛑 停止 PC-01 任務", "callback_data": "stop:PC-01"},
+            {"text": "✅ 核准放行", "callback_data": "approve:PC-01"},
+        ]
+    ]
+    if include_pc02:
+        rows.append(
+            [
+                {"text": "🛑 停止 PC-02 任務", "callback_data": "stop:PC-02"},
+            ]
+        )
+    return {"inline_keyboard": rows}
+
+
+def build_wait_keyboard(device_name="PC-01"):
+    dev = normalize_device(device_name)
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "✅ 核准放行", "callback_data": f"approve:{dev}"},
+                {"text": "🔍 查詢進度", "callback_data": "status:refresh"},
+                {"text": f"🛑 停止 {dev} 任務", "callback_data": f"stop:{dev}"},
+            ]
+        ]
+    }
+
+
+def build_dispatch_confirmation_card(decision, task_id=None):
+    dev = decision["device"]
+    ag = decision["agent"]
+    kw = decision.get("matched_keyword")
+    rule = decision.get("matched_rule", "default")
+    if rule.startswith("explicit"):
+        basis = f"明確指定（{rule}）"
+        if kw:
+            basis += f" + 關鍵字「{kw}」"
+    elif kw:
+        basis = f"關鍵字「{kw}」自動分流"
+    else:
+        basis = "預設分流"
+
+    preview = redact_secrets(decision.get("task_text", ""))[:300]
+    lines = [
+        "📥 TY-JARVIS 任務已接收並分派",
+        f"• 指派主機：{dev}",
+        f"• 執行代理：{ag}",
+        f"• 分流依據：{basis}",
+    ]
+    if task_id:
+        lines.append(f"• 佇列編號：{task_id}")
+    lines.append(f"• 任務內容：{preview}")
+    return "\n".join(lines)
+
+
+def build_status_card(snapshot):
+    devices = snapshot.get("devices") or ["PC-01", "PC-02"]
+    heartbeats = snapshot.get("heartbeats") or {}
+    running_by_dev = snapshot.get("running") or {}
+    checked_at = snapshot.get("checked_at") or dt.datetime.now().strftime("%H:%M:%S")
+
+    lines = [f"📊 TY-JARVIS 雙機即時狀態看板（{checked_at}）"]
+    for dev in devices:
+        hb = heartbeats.get(dev) or "⚪ 尚未偵測到在線心跳"
+        lines.append(f"\n🖥️ {dev}：{redact_secrets(hb)}")
+        tasks = running_by_dev.get(dev) or []
+        if not tasks:
+            lines.append("  • 執行中任務：無（待命中）")
+        else:
+            for item in tasks[:6]:
+                lines.append(f"  • {redact_secrets(item)}")
+    return "\n".join(lines)
+
+
+def format_status_notification(device_name, agent, task_name, status, pct=None, notes=None):
+    dev = status_reporter.get_device_name(device_name)
+    ag = (agent or "AGENT").strip() or "AGENT"
+    tk = redact_secrets(task_name or "TASK").strip().replace("\r", " ").replace("\n", " ")[:160]
+    norm = (status or "RUNNING").strip().upper()
+    icon = status_reporter.resolve_icon(status=norm)
+    p = status_reporter.clamp_pct(pct, status=norm)
+
+    if norm in {"DONE", "COMPLETED", "PASS"}:
+        header = "✅ TY-JARVIS 任務完成"
+    elif norm in {"WAIT", "WAITING", "APPROVAL", "NEEDS_APPROVAL"}:
+        header = "⏸️ TY-JARVIS 任務待確認"
+    elif norm in {"ERROR", "FAIL", "FAILED", "REVIEW"}:
+        header = "❌ TY-JARVIS 任務異常／需檢視"
+    else:
+        header = f"{icon} TY-JARVIS 任務更新"
+
+    lines = [
+        header,
+        f"• 對象：[{dev} | {ag}]",
+        f"• 任務：{tk} ({p}%)",
+    ]
+    if notes:
+        safe_notes = redact_secrets(notes).strip()
+        if len(safe_notes) > 350:
+            safe_notes = safe_notes[:349] + "…"
+        if safe_notes:
+            lines.append(f"• 摘要：{safe_notes}")
+    return "\n".join(lines)
+
+
+def _build_ssl_context():
+    ctx = ssl.create_default_context()
+    ca_bundle = os.environ.get("TELEGRAM_CA_BUNDLE", "").strip()
+    if ca_bundle and Path(ca_bundle).is_file():
+        ctx.load_verify_locations(cafile=ca_bundle)
+    if hasattr(ssl, "enum_certificates"):
+        pems = []
+        for store in ("ROOT", "CA"):
+            try:
+                for cert, encoding, _trust in ssl.enum_certificates(store):
+                    if encoding == "x509_asn":
+                        pems.append(ssl.DER_cert_to_PEM_cert(cert))
+            except OSError:
+                continue
+        if pems:
+            try:
+                ctx.load_verify_locations(cadata="\n".join(pems))
+            except ssl.SSLError:
+                for pem in pems:
+                    try:
+                        ctx.load_verify_locations(cadata=pem)
+                    except ssl.SSLError:
+                        continue
+    return ctx
+
+
+class TelegramBotClient:
+    """Minimal stdlib Telegram Bot API client (Long Polling + Send + Callback Answer)."""
+
+    def __init__(self, token=None, chat_id=None, api_base=DEFAULT_API_BASE, opener=None, ssl_context=None):
+        self.token = get_bot_token(token)
+        self.default_chat_id = get_chat_id(chat_id)
+        self.api_base = api_base.rstrip("/")
+        self._custom_opener = opener
+        self._ssl_context = ssl_context
+
+    def _open(self, req, timeout):
+        if self._custom_opener is not None:
+            return self._custom_opener(req, timeout=timeout)
+        if self._ssl_context is None:
+            self._ssl_context = _build_ssl_context()
+        return urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context)
+
+    def api_call(self, method, payload=None, timeout=15):
+        if not self.token:
+            raise TelegramHubError("TELEGRAM_BOT_TOKEN is not configured")
+        url = f"{self.api_base}/bot{self.token}/{method}"
+        body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        try:
+            with self._open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            raise TelegramHubError(
+                f"Telegram API {method} HTTP {exc.code}: {redact_secrets(err_body)[:200]}"
+            ) from None
+        except Exception as exc:
+            raise TelegramHubError(
+                f"Telegram API {method} request failed: {redact_secrets(str(exc))[:200]}"
+            ) from None
+
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise TelegramHubError(f"Telegram API {method} returned non-JSON response") from None
+
+        if not isinstance(data, dict) or not data.get("ok"):
+            desc = redact_secrets(str(data.get("description", "unknown error"))) if isinstance(data, dict) else "invalid"
+            raise TelegramHubError(f"Telegram API {method} error: {desc}")
+        return data.get("result")
+
+    def get_updates(self, offset=None, timeout=25):
+        payload = {
+            "timeout": int(timeout),
+            "allowed_updates": ["message", "callback_query"],
+        }
+        if offset is not None:
+            payload["offset"] = int(offset)
+        return self.api_call("getUpdates", payload=payload, timeout=int(timeout) + 10) or []
+
+    def send_message(self, text, chat_id=None, reply_markup=None, parse_mode=None, timeout=10):
+        target_chat = get_chat_id(chat_id if chat_id is not None else self.default_chat_id)
+        if not target_chat:
+            raise TelegramHubError("TELEGRAM_CHAT_ID is not configured")
+        safe_text = redact_secrets(text)
+        if len(safe_text) > TELEGRAM_MSG_LIMIT:
+            safe_text = safe_text[: TELEGRAM_MSG_LIMIT - 1] + "…"
+        payload = {
+            "chat_id": target_chat,
+            "text": safe_text,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        return self.api_call("sendMessage", payload=payload, timeout=timeout)
+
+    def answer_callback_query(self, callback_query_id, text="", show_alert=False, timeout=10):
+        payload = {
+            "callback_query_id": str(callback_query_id),
+            "text": redact_secrets(text)[:180],
+            "show_alert": bool(show_alert),
+        }
+        return self.api_call("answerCallbackQuery", payload=payload, timeout=timeout)
+
+
+def notify_task_status(
+    device_name,
+    agent,
+    task_name,
+    status,
+    pct=None,
+    notes=None,
+    client=None,
+    timeout=6,
+):
+    if client is None:
+        if not is_telegram_enabled():
+            return None
+        client = TelegramBotClient()
+    norm = (status or "").strip().upper()
+    text = format_status_notification(
+        device_name=device_name,
+        agent=agent,
+        task_name=task_name,
+        status=norm,
+        pct=pct,
+        notes=notes,
+    )
+    reply_markup = (
+        build_wait_keyboard(device_name=device_name)
+        if norm in {"WAIT", "WAITING", "APPROVAL", "NEEDS_APPROVAL"}
+        else None
+    )
+    return client.send_message(text, reply_markup=reply_markup, timeout=timeout)
+
+
+def send_ready_message(text="🚀 TY-JARVIS 指揮部已連線就緒", client=None):
+    bot = client or TelegramBotClient()
+    return bot.send_message(text, reply_markup=build_status_keyboard(include_pc02=True), timeout=15)
+
+
+def _find_google_list_id(svc, title, create_if_missing=False):
+    for item in status_reporter.pages(svc.tasklists().list, maxResults=100):
+        if item.get("title") == title:
+            return item["id"]
+    if not create_if_missing:
+        raise TelegramHubError(f"Google Tasks list not found: {title}")
+    created = svc.tasklists().insert(body={"title": title}).execute(num_retries=0)
+    return created["id"]
+
+
+def default_enqueue_to_google_tasks(decision, raw_text, meta=None, svc=None):
+    client = svc if svc is not None else status_reporter.connect()
+    inbox_id = _find_google_list_id(client, "JARVIS_INBOX", create_if_missing=False)
+    stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    note_lines = [
+        "來源：Telegram JARVIS 指揮部",
+        f"時間：{stamp}",
+        f"分流目標：{decision['device']} | {decision['agent']}",
+    ]
+    if decision.get("matched_keyword"):
+        note_lines.append(f"命中關鍵字：{decision['matched_keyword']}")
+    created = client.tasks().insert(
+        tasklist=inbox_id,
+        body={
+            "title": decision["inbox_title"][:500],
+            "notes": status_reporter.sanitize_notes("\n".join(note_lines)),
+            "status": "needsAction",
+        },
+    ).execute(num_retries=0)
+    return created
+
+
+def default_collect_status_snapshot(svc=None, work_root=None, rules_path=None):
+    rules = load_routing_rules(rules_path)
+    devices = [normalize_device(d, rules) for d in (rules.get("devices") or ["PC-01", "PC-02"])]
+    heartbeats = {}
+    running = {d: [] for d in devices}
+
+    # 1) Read dual-PC status board from Google Tasks JARVIS_STATUS
+    try:
+        client = svc if svc is not None else status_reporter.connect()
+        status_list_name = status_reporter.get_status_list_name()
+        status_list_id = status_reporter.ensure_status_list(
+            client, list_name=status_list_name, create_if_missing=False
+        )
+        for item in status_reporter.pages(
+            client.tasks().list,
+            tasklist=status_list_id,
+            showCompleted=False,
+            showDeleted=False,
+            showHidden=False,
+            maxResults=100,
+        ):
+            title = (item.get("title") or "").strip()
+            m_hb = re.match(r"^\[HB\s*\|\s*([^\]]+?)\]\s*(.+)$", title, re.IGNORECASE)
+            if m_hb:
+                dev = normalize_device(m_hb.group(1), rules)
+                heartbeats[dev] = m_hb.group(2).strip()
+                if dev not in devices:
+                    devices.append(dev)
+                    running.setdefault(dev, [])
+                continue
+            m_st = re.match(r"^\[([^|\]]+?)\s*\|\s*([^\]]+?)\]\s*(.+)$", title)
+            if m_st:
+                dev = normalize_device(m_st.group(1), rules)
+                ag = m_st.group(2).strip()
+                rest = m_st.group(3).strip()
+                running.setdefault(dev, []).append(f"[{ag}] {rest}")
+                if dev not in devices:
+                    devices.append(dev)
+    except Exception as exc:
+        heartbeats.setdefault("BOARD", f"Google Tasks 狀態看板讀取異常 ({type(exc).__name__})")
+
+    # 2) Merge local active_tasks.json for real-time local PID/thread visibility
+    active_file = (ROOT / "WORKSPACE" if work_root is None else Path(work_root)) / "active_tasks.json"
+    if active_file.is_file():
+        try:
+            data = json.loads(active_file.read_text(encoding="utf-8"))
+            local_dev = normalize_device(data.get("device") or status_reporter.get_device_name(), rules)
+            for entry in data.get("tasks") or []:
+                ag = entry.get("agent", "AGENT")
+                label = entry.get("title") or entry.get("intent") or "執行中任務"
+                pid = entry.get("pid")
+                tid = entry.get("thread_id")
+                tag = f"PID:{pid}" if pid else (f"Thread:{tid}" if tid else "LIVE")
+                line = f"[{ag}] 🔄 {label[:80]} ({tag})"
+                running.setdefault(local_dev, [])
+                if line not in running[local_dev]:
+                    running[local_dev].append(line)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    return {
+        "devices": devices,
+        "heartbeats": heartbeats,
+        "running": running,
+        "checked_at": dt.datetime.now().strftime("%H:%M:%S"),
+    }
+
+
+def default_execute_control_action(
+    action, target_device, detail="", device_name=None, svc=None, work_root=None, killer=None
+):
+    import remote_worker
+
+    act = str(action or "").strip().upper()
+    local_dev = status_reporter.get_device_name(device_name).upper()
+    target = normalize_device(target_device or local_dev)
+    summaries = []
+
+    if target in {local_dev, "ALL"}:
+        cmd_info = {
+            "target": local_dev,
+            "action": act,
+            "arg": detail.strip(),
+            "tail": "",
+            "notes": detail.strip(),
+            "payload": detail.strip(),
+        }
+        local_summary = remote_worker.execute_cmd_action(
+            cmd_info,
+            task={"id": f"tg-{act.lower()}-{int(time.time())}"},
+            device_name=local_dev,
+            root=work_root,
+            killer=killer,
+        )
+        summaries.append(f"{local_dev}: {local_summary}")
+
+    if target != local_dev:
+        remote_target = "PC-02" if target == "ALL" and local_dev == "PC-01" else target
+        try:
+            client = svc if svc is not None else status_reporter.connect()
+            inbox_id = _find_google_list_id(client, "JARVIS_INBOX", create_if_missing=False)
+            title = f"[CMD | {remote_target} | {act}]"
+            if detail.strip():
+                title += f" {detail.strip()[:120]}"
+            client.tasks().insert(
+                tasklist=inbox_id,
+                body={
+                    "title": title,
+                    "notes": status_reporter.sanitize_notes(detail.strip() or f"Telegram {act} 指令"),
+                    "status": "needsAction",
+                },
+            ).execute(num_retries=0)
+            summaries.append(f"{remote_target}: 已寫入遠端控制指令 {title}")
+        except Exception as exc:
+            summaries.append(f"{remote_target}: 遠端指令派發失敗 ({type(exc).__name__})")
+
+    return "\n".join(summaries) if summaries else f"未執行任何動作 ({target} / {act})"
+
+
+class TelegramCommandHub:
+    """Long-polling Telegram group hub for natural-language dispatch and quick control."""
+
+    def __init__(
+        self,
+        client=None,
+        allowed_chat_id=None,
+        allowed_user_id=None,
+        device_name=None,
+        rules_path=None,
+        enqueue_task_fn=None,
+        status_provider_fn=None,
+        control_action_fn=None,
+        poll_timeout=25,
+    ):
+        self.client = client or TelegramBotClient()
+        self.allowed_chat_id = get_chat_id(allowed_chat_id)
+        self.allowed_user_id = get_allowed_user_id(allowed_user_id)
+        self.device_name = status_reporter.get_device_name(device_name)
+        self.rules_path = rules_path
+        self.enqueue_task_fn = enqueue_task_fn or default_enqueue_to_google_tasks
+        self.status_provider_fn = status_provider_fn or (
+            lambda: default_collect_status_snapshot(rules_path=self.rules_path)
+        )
+        self.control_action_fn = control_action_fn or (
+            lambda action, target, detail: default_execute_control_action(
+                action, target, detail, device_name=self.device_name
+            )
+        )
+        self.poll_timeout = int(poll_timeout)
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._offset = None
+
+    def _parse_control_args(self, arg_text, default_target="PC-01"):
+        rules = load_routing_rules(self.rules_path)
+        raw = (arg_text or "").strip()
+        if not raw:
+            return normalize_device(default_target, rules), ""
+        parts = raw.split(None, 1)
+        first = parts[0].lstrip("@").upper()
+        if first in (rules.get("device_aliases") or {}) or re.fullmatch(r"PC-?\d+|ALL", first):
+            return normalize_device(first, rules), (parts[1].strip() if len(parts) > 1 else "")
+        return normalize_device(default_target, rules), raw
+
+    def _handle_status(self):
+        snapshot = self.status_provider_fn()
+        card = build_status_card(snapshot)
+        self.client.send_message(
+            card,
+            chat_id=self.allowed_chat_id,
+            reply_markup=build_status_keyboard(include_pc02=True),
+        )
+        return {"handled": True, "action": "status", "card": card}
+
+    def _handle_stop(self, target_device, detail=""):
+        summary = self.control_action_fn("STOP", target_device, detail)
+        msg = f"🛑 停止指令已送出（目標：{target_device}）\n{summary}"
+        self.client.send_message(msg, chat_id=self.allowed_chat_id)
+        return {"handled": True, "action": "stop", "target": target_device, "summary": summary}
+
+    def _handle_approve(self, target_device, detail=""):
+        note = detail.strip() or "Telegram 指揮部核准放行"
+        summary = self.control_action_fn("APPROVE", target_device, note)
+        msg = f"✅ 核准放行已送出（目標：{target_device}）\n{summary}"
+        self.client.send_message(msg, chat_id=self.allowed_chat_id)
+        return {"handled": True, "action": "approve", "target": target_device, "summary": summary}
+
+    def _handle_callback(self, ctx):
+        cb_id = ctx.get("callback_id")
+        data = ctx.get("data", "")
+        if data == "status:refresh":
+            if cb_id:
+                self.client.answer_callback_query(cb_id, text="正在刷新雙機狀態...")
+            return self._handle_status()
+        if data.startswith("stop:"):
+            target = normalize_device(data.split(":", 1)[1] or "PC-01")
+            if cb_id:
+                self.client.answer_callback_query(cb_id, text=f"已觸發停止 {target} 任務")
+            return self._handle_stop(target)
+        if data.startswith("approve:"):
+            target = normalize_device(data.split(":", 1)[1] or "PC-01")
+            if cb_id:
+                self.client.answer_callback_query(cb_id, text=f"已核准放行 {target}")
+            return self._handle_approve(target, "Telegram 按鈕一鍵核准放行")
+        if cb_id:
+            self.client.answer_callback_query(cb_id, text="未支援的操作按鈕")
+        return {"handled": False, "reason": "unknown_callback", "data": data}
+
+    def _handle_message(self, ctx):
+        text = ctx.get("text", "").strip()
+        if not text:
+            return {"handled": False, "reason": "empty_text"}
+
+        m_cmd = SLASH_CMD_RE.match(text)
+        if m_cmd:
+            cmd = m_cmd.group("cmd").lower()
+            arg = (m_cmd.group("arg") or "").strip()
+            if cmd == "status":
+                return self._handle_status()
+            if cmd == "stop":
+                target, detail = self._parse_control_args(arg, default_target=self.device_name)
+                return self._handle_stop(target, detail)
+            if cmd == "approve":
+                target, detail = self._parse_control_args(arg, default_target=self.device_name)
+                return self._handle_approve(target, detail)
+            if cmd in {"help", "start"}:
+                help_text = (
+                    "🤖 TY-JARVIS 指揮部指令說明\n"
+                    "• 直接輸入自然口語任務：自動依 routing_rules.json 分流派工\n"
+                    "• 明確指定主機/代理：[PC-02 | Codex] 任務內容 或 @PC02 任務內容\n"
+                    "• /status：查看 PC-01 / PC-02 心跳與執行中任務卡片\n"
+                    "• /stop [PC-01|PC-02|ALL]：停止指定主機執行中任務\n"
+                    "• /approve [PC-01|PC-02|ALL] [備註]：核准放行待確認任務"
+                )
+                self.client.send_message(
+                    help_text,
+                    chat_id=self.allowed_chat_id,
+                    reply_markup=build_status_keyboard(include_pc02=True),
+                )
+                return {"handled": True, "action": "help"}
+            return {"handled": False, "reason": "unknown_command", "cmd": cmd}
+
+        # Natural language task dispatch (including OK Google voice-to-text)
+        decision = route_message(text, rules_path=self.rules_path)
+        queued = self.enqueue_task_fn(decision, text, ctx)
+        task_id = queued.get("id") if isinstance(queued, dict) else None
+        card = build_dispatch_confirmation_card(decision, task_id=task_id)
+        self.client.send_message(
+            card,
+            chat_id=self.allowed_chat_id,
+            reply_markup=build_status_keyboard(include_pc02=True),
+        )
+        return {
+            "handled": True,
+            "action": "dispatch",
+            "decision": decision,
+            "task_id": task_id,
+            "card": card,
+        }
+
+    def handle_update(self, update):
+        if not is_authorized_update(
+            update,
+            allowed_chat_id=self.allowed_chat_id,
+            allowed_user_id=self.allowed_user_id,
+        ):
+            return {"handled": False, "reason": "unauthorized"}
+        ctx = extract_update_context(update)
+        if ctx["kind"] == "callback_query":
+            return self._handle_callback(ctx)
+        return self._handle_message(ctx)
+
+    def poll_once(self, offset=None, timeout=None):
+        use_offset = self._offset if offset is None else offset
+        use_timeout = self.poll_timeout if timeout is None else timeout
+        updates = self.client.get_updates(offset=use_offset, timeout=use_timeout)
+        results = []
+        next_offset = use_offset
+        for upd in updates:
+            uid = upd.get("update_id")
+            if isinstance(uid, int):
+                next_offset = uid + 1
+                self._offset = next_offset
+            try:
+                results.append(self.handle_update(upd))
+            except Exception as exc:
+                print(
+                    f"TELEGRAM HUB HANDLE ERROR ({type(exc).__name__}): {redact_secrets(str(exc))[:200]}",
+                    flush=True,
+                )
+        return next_offset, results
+
+    def _run_loop(self):
+        backoff = 3
+        print(
+            f"TELEGRAM HUB LISTENER STARTED (device={self.device_name}, chat={self.allowed_chat_id})",
+            flush=True,
+        )
+        while not self._stop_event.is_set():
+            try:
+                self.poll_once()
+                backoff = 3
+            except Exception as exc:
+                print(
+                    f"TELEGRAM HUB POLL WARN ({type(exc).__name__}): retry in {backoff}s",
+                    flush=True,
+                )
+                self._stop_event.wait(backoff)
+                backoff = min(60, backoff * 2)
+
+    def start_background(self):
+        if self._thread is not None and self._thread.is_alive():
+            return self._thread
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name="jarvis-telegram-hub",
+            daemon=True,
+        )
+        self._thread.start()
+        return self._thread
+
+    def stop(self, timeout=2.0):
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+
+def start_telegram_hub_thread(device_name=None, rules_path=None, **hub_kwargs):
+    if not should_start_hub_listener(device_name=device_name, rules_path=rules_path):
+        return None
+    hub = TelegramCommandHub(device_name=device_name, rules_path=rules_path, **hub_kwargs)
+    hub.start_background()
+    return hub
+
+
+def main(argv=None):
+    status_reporter._configure_stdio()
+    status_reporter.env_load()
+    parser = argparse.ArgumentParser(description="TY JARVIS Telegram Command Hub")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--listen", action="store_true", help="Run Long Polling listener in foreground")
+    group.add_argument("--send-test", action="store_true", help="Send ready confirmation message to Telegram group")
+    group.add_argument("--notify", default=None, help="Send a custom message to Telegram group")
+    args = parser.parse_args(argv)
+
+    if args.send_test:
+        res = send_ready_message("🚀 TY-JARVIS 指揮部已連線就緒")
+        print(f"TELEGRAM TEST SENT: message_id={res.get('message_id')}", flush=True)
+        return res
+
+    if args.notify:
+        res = TelegramBotClient().send_message(args.notify)
+        print(f"TELEGRAM NOTIFY SENT: message_id={res.get('message_id')}", flush=True)
+        return res
+
+    hub = TelegramCommandHub()
+    try:
+        hub._run_loop()
+    except KeyboardInterrupt:
+        hub.stop()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except TelegramHubError as exc:
+        raise SystemExit(f"STOP: {exc}") from None
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None

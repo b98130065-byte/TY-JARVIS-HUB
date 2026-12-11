@@ -1,0 +1,489 @@
+import datetime as dt
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import remote_worker
+import status_reporter
+import telegram_hub
+from tests.test_status_and_cmd import FakeGoogleTasksService
+
+
+ALLOWED_CHAT = "-100999888777"
+ALLOWED_USER = "123456789"
+
+
+class FakeTelegramClient:
+    def __init__(self, updates=None):
+        self.updates = list(updates or [])
+        self.sent_messages = []
+        self.answered_callbacks = []
+        self.get_updates_calls = []
+
+    def get_updates(self, offset=None, timeout=25):
+        self.get_updates_calls.append({"offset": offset, "timeout": timeout})
+        batch = list(self.updates)
+        self.updates.clear()
+        return batch
+
+    def send_message(self, text, chat_id=None, reply_markup=None, parse_mode=None, timeout=10):
+        msg = {
+            "message_id": len(self.sent_messages) + 100,
+            "chat_id": str(chat_id or ALLOWED_CHAT),
+            "text": telegram_hub.redact_secrets(text),
+            "reply_markup": reply_markup,
+            "parse_mode": parse_mode,
+        }
+        self.sent_messages.append(msg)
+        return msg
+
+    def answer_callback_query(self, callback_query_id, text="", show_alert=False, timeout=10):
+        ans = {
+            "callback_query_id": callback_query_id,
+            "text": text,
+            "show_alert": show_alert,
+        }
+        self.answered_callbacks.append(ans)
+        return True
+
+
+def _make_msg_update(update_id, text, chat_id=-100999888777, user_id=123456789, is_bot=False):
+    return {
+        "update_id": update_id,
+        "message": {
+            "message_id": update_id * 10,
+            "chat": {"id": chat_id, "type": "supergroup"},
+            "from": {"id": user_id, "is_bot": is_bot, "username": "commander"},
+            "text": text,
+        },
+    }
+
+
+def _make_cb_update(update_id, data, chat_id=-100999888777, user_id=123456789, is_bot=False):
+    return {
+        "update_id": update_id,
+        "callback_query": {
+            "id": f"cb-{update_id}",
+            "from": {"id": user_id, "is_bot": is_bot, "username": "commander"},
+            "data": data,
+            "message": {
+                "message_id": update_id * 10,
+                "chat": {"id": chat_id, "type": "supergroup"},
+            },
+        },
+    }
+
+
+class TestTelegramWhitelistAndRouting(unittest.TestCase):
+    def test_whitelist_strictly_filters_chat_user_and_bot(self):
+        ok_msg = _make_msg_update(1, "檢查 BIPV 圖說")
+        wrong_chat = _make_msg_update(2, "檢查 BIPV 圖說", chat_id=-999999)
+        wrong_user = _make_msg_update(3, "檢查 BIPV 圖說", user_id=888888)
+        bot_sender = _make_msg_update(4, "檢查 BIPV 圖說", is_bot=True)
+        ok_cb = _make_cb_update(5, "status:refresh")
+        bad_cb = _make_cb_update(6, "stop:PC-01", user_id=777777)
+
+        self.assertTrue(telegram_hub.is_authorized_update(ok_msg, ALLOWED_CHAT, ALLOWED_USER))
+        self.assertFalse(telegram_hub.is_authorized_update(wrong_chat, ALLOWED_CHAT, ALLOWED_USER))
+        self.assertFalse(telegram_hub.is_authorized_update(wrong_user, ALLOWED_CHAT, ALLOWED_USER))
+        self.assertFalse(telegram_hub.is_authorized_update(bot_sender, ALLOWED_CHAT, ALLOWED_USER))
+        self.assertTrue(telegram_hub.is_authorized_update(ok_cb, ALLOWED_CHAT, ALLOWED_USER))
+        self.assertFalse(telegram_hub.is_authorized_update(bad_cb, ALLOWED_CHAT, ALLOWED_USER))
+        # Fail closed when whitelist env is missing
+        with patch.dict(os.environ, {"TELEGRAM_CHAT_ID": "", "TELEGRAM_ALLOWED_USER_ID": ""}):
+            self.assertFalse(telegram_hub.is_authorized_update(ok_msg))
+
+    def test_keyword_routing_from_routing_rules_json(self):
+        # CAD / 3D keywords -> PC-01 | Antigravity
+        for sample, kw in [
+            ("幫我產生 BIPV 立面配置草圖", "BIPV"),
+            ("開啟 AutoCAD 繪製管線平面圖", "AutoCAD"),
+            ("建立 3D 結構檢討模型", "3D"),
+            ("匯出 2D DXF 工程圖", "DXF"),
+            ("調整 SolidWorks 鈑金零件參數", "SolidWorks"),
+        ]:
+            dec = telegram_hub.route_message(sample)
+            self.assertEqual(dec["device"], "PC-01", sample)
+            self.assertEqual(dec["agent"], "Antigravity", sample)
+            self.assertEqual(dec["matched_keyword"], kw, sample)
+            self.assertTrue(dec["inbox_title"].startswith("[PC-01 | Antigravity] "), sample)
+
+        # Dev / script keywords -> PC-01 | Codex
+        for sample, kw in [
+            ("檢視 EMS 資料轉換規格", "EMS"),
+            ("重構專案模組架構", "架構"),
+            ("補齊離線單元測試", "測試"),
+            ("寫一個批次整理腳本", "腳本"),
+            ("最佳化 Python 排程程式", "Python"),
+            ("整理 Git 分支與提交紀錄", "Git"),
+        ]:
+            dec = telegram_hub.route_message(sample)
+            self.assertEqual(dec["device"], "PC-01", sample)
+            self.assertEqual(dec["agent"], "Codex", sample)
+            self.assertEqual(dec["matched_keyword"], kw, sample)
+            self.assertTrue(dec["inbox_title"].startswith("[PC-01 | Codex] "), sample)
+
+    def test_explicit_prefix_and_at_mention_override_keywords(self):
+        # Explicit [PC-02 | Codex] overrides BIPV keyword
+        d1 = telegram_hub.route_message("[PC-02 | Codex] 檢查 BIPV 參數表格")
+        self.assertEqual(d1["device"], "PC-02")
+        self.assertEqual(d1["agent"], "Codex")
+        self.assertEqual(d1["task_text"], "檢查 BIPV 參數表格")
+        self.assertEqual(d1["inbox_title"], "[PC-02 | Codex] 檢查 BIPV 參數表格")
+
+        # Explicit [PC-01 | Antigravity] overrides Python keyword
+        d2 = telegram_hub.route_message("[PC-01 | Antigravity] 用 Python 產生模型預覽")
+        self.assertEqual(d2["device"], "PC-01")
+        self.assertEqual(d2["agent"], "Antigravity")
+
+        # @PC02 + keyword auto-selects agent while honoring PC-02
+        d3 = telegram_hub.route_message("@PC02 繪製 BIPV 3D 結構圖")
+        self.assertEqual(d3["device"], "PC-02")
+        self.assertEqual(d3["agent"], "Antigravity")
+        self.assertEqual(d3["inbox_title"], "[PC-02 | Antigravity] 繪製 BIPV 3D 結構圖")
+
+        # @PC01 + Codex keyword
+        d4 = telegram_hub.route_message("@PC01 幫我跑單元測試並檢查 Git 狀態")
+        self.assertEqual(d4["device"], "PC-01")
+        self.assertEqual(d4["agent"], "Codex")
+
+    def test_custom_routing_rules_can_switch_cad_to_pc02(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_rules = Path(tmp) / "routing_rules.json"
+            cfg = telegram_hub.load_routing_rules()
+            cfg["rules"][0]["device"] = "PC-02"
+            custom_rules.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+            dec = telegram_hub.route_message("請繪製 SolidWorks 支架", rules_path=custom_rules)
+            self.assertEqual(dec["device"], "PC-02")
+            self.assertEqual(dec["agent"], "Antigravity")
+
+
+class TestTelegramHubCommandsAndCallbacks(unittest.TestCase):
+    def test_natural_language_dispatch_and_unauthorized_ignored(self):
+        svc = FakeGoogleTasksService(["JARVIS_INBOX", "JARVIS_STATUS"])
+        bot = FakeTelegramClient(
+            updates=[
+                _make_msg_update(10, "陌生人訊息", user_id=999999),
+                _make_msg_update(11, "請幫我建立 BIPV 3D 屋頂模型"),
+            ]
+        )
+        hub = telegram_hub.TelegramCommandHub(
+            client=bot,
+            allowed_chat_id=ALLOWED_CHAT,
+            allowed_user_id=ALLOWED_USER,
+            device_name="PC-01",
+            enqueue_task_fn=lambda dec, raw, meta: telegram_hub.default_enqueue_to_google_tasks(
+                dec, raw, meta, svc=svc
+            ),
+        )
+
+        next_offset, results = hub.poll_once(offset=1)
+        self.assertEqual(next_offset, 12)
+        self.assertEqual(len(results), 2)
+        self.assertFalse(results[0]["handled"])
+        self.assertEqual(results[0]["reason"], "unauthorized")
+        self.assertTrue(results[1]["handled"])
+        self.assertEqual(results[1]["action"], "dispatch")
+
+        inbox_id = svc.store["lists"][0]["id"]
+        queued = svc.store["tasks"][inbox_id]
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["title"], "[PC-01 | Antigravity] 請幫我建立 BIPV 3D 屋頂模型")
+
+        # Confirmation card sent to Telegram group
+        self.assertEqual(len(bot.sent_messages), 1)
+        card = bot.sent_messages[0]["text"]
+        self.assertIn("指派主機：PC-01", card)
+        self.assertIn("執行代理：Antigravity", card)
+        self.assertIn("BIPV", card)
+        self.assertIsNotNone(bot.sent_messages[0]["reply_markup"])
+
+    def test_status_command_and_inline_keyboard_callbacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp) / "WORKSPACE"
+            work_root.mkdir(parents=True, exist_ok=True)
+            active_file = work_root / "active_tasks.json"
+            remote_worker.register_active_task(
+                33333, "CODEX", intent="執行整合測試", path=active_file
+            )
+
+            svc = FakeGoogleTasksService(["JARVIS_INBOX", "JARVIS_STATUS"])
+            status_reporter.send_heartbeat(
+                svc, device_name="PC-01", list_name="JARVIS_STATUS", now=dt.datetime(2026, 12, 11, 13, 30)
+            )
+            status_reporter.send_heartbeat(
+                svc, device_name="PC-02", list_name="JARVIS_STATUS", now=dt.datetime(2026, 12, 11, 13, 29)
+            )
+            status_reporter.report_status(
+                svc,
+                agent="Antigravity",
+                task_name="繪製BIPV支架",
+                pct=60,
+                status="RUNNING",
+                device_name="PC-02",
+                list_name="JARVIS_STATUS",
+                notify_telegram=False,
+            )
+
+            killed_pids = []
+            bot = FakeTelegramClient()
+
+            def fake_control(action, target, detail):
+                with patch.object(
+                    remote_worker,
+                    "terminate_pid",
+                    side_effect=lambda pid: (killed_pids.append(pid) or True, "killed"),
+                ):
+                    return telegram_hub.default_execute_control_action(
+                        action,
+                        target,
+                        detail,
+                        device_name="PC-01",
+                        svc=svc,
+                        work_root=work_root,
+                    )
+
+            hub = telegram_hub.TelegramCommandHub(
+                client=bot,
+                allowed_chat_id=ALLOWED_CHAT,
+                allowed_user_id=ALLOWED_USER,
+                device_name="PC-01",
+                status_provider_fn=lambda: telegram_hub.default_collect_status_snapshot(
+                    svc=svc, work_root=work_root
+                ),
+                control_action_fn=fake_control,
+            )
+
+            # 1) /status command
+            res_status = hub.handle_update(_make_msg_update(20, "/status@TYJarvisBot"))
+            self.assertTrue(res_status["handled"])
+            self.assertEqual(res_status["action"], "status")
+            status_msg = bot.sent_messages[-1]
+            self.assertIn("PC-01", status_msg["text"])
+            self.assertIn("PC-02", status_msg["text"])
+            self.assertIn("ONLINE (13:30)", status_msg["text"])
+            self.assertIn("ONLINE (13:29)", status_msg["text"])
+            self.assertIn("繪製BIPV支架", status_msg["text"])
+            self.assertIn("PID:33333", status_msg["text"])
+
+            # Verify Inline Keyboard buttons
+            kb = status_msg["reply_markup"]["inline_keyboard"]
+            button_texts = [btn["text"] for row in kb for btn in row]
+            button_data = [btn["callback_data"] for row in kb for btn in row]
+            self.assertTrue(any("查詢進度" in t for t in button_texts))
+            self.assertTrue(any("停止 PC-01 任務" in t for t in button_texts))
+            self.assertTrue(any("核准放行" in t for t in button_texts))
+            self.assertIn("status:refresh", button_data)
+            self.assertIn("stop:PC-01", button_data)
+            self.assertIn("approve:PC-01", button_data)
+
+            # 2) Callback button: status:refresh
+            res_cb_refresh = hub.handle_update(_make_cb_update(21, "status:refresh"))
+            self.assertTrue(res_cb_refresh["handled"])
+            self.assertEqual(bot.answered_callbacks[-1]["callback_query_id"], "cb-21")
+
+            # 3) Callback button: stop:PC-01 terminates local PID 33333
+            res_cb_stop = hub.handle_update(_make_cb_update(22, "stop:PC-01"))
+            self.assertTrue(res_cb_stop["handled"])
+            self.assertEqual(killed_pids, [33333])
+            self.assertIn("33333", bot.sent_messages[-1]["text"])
+
+            # 4) Callback button: approve:PC-01 writes local approval flag
+            res_cb_app = hub.handle_update(_make_cb_update(23, "approve:PC-01"))
+            self.assertTrue(res_cb_app["handled"])
+            self.assertTrue(remote_worker.has_approval("一鍵核准放行", root=work_root))
+
+            # 5) /stop PC-02 and /approve PC-02 enqueue remote CMD tasks into JARVIS_INBOX
+            res_stop_pc02 = hub.handle_update(_make_msg_update(24, "/stop PC-02"))
+            res_app_pc02 = hub.handle_update(_make_msg_update(25, "/approve PC-02 放行結構圖"))
+            self.assertTrue(res_stop_pc02["handled"])
+            self.assertTrue(res_app_pc02["handled"])
+            inbox_id = svc.store["lists"][0]["id"]
+            inbox_titles = [t["title"] for t in svc.store["tasks"][inbox_id]]
+            self.assertTrue(any(t.startswith("[CMD | PC-02 | STOP]") for t in inbox_titles))
+            self.assertTrue(any(t.startswith("[CMD | PC-02 | APPROVE]") for t in inbox_titles))
+
+
+class TestTelegramNotificationsAndWorkerIntegration(unittest.TestCase):
+    def test_status_reporter_notifies_telegram_on_done_wait_error_only(self):
+        svc = FakeGoogleTasksService(["JARVIS_STATUS"])
+        bot = FakeTelegramClient()
+
+        def notify_via_bot(**kw):
+            return telegram_hub.notify_task_status(client=bot, **kw)
+
+        # RUNNING should NOT push Telegram notification
+        status_reporter.report_status(
+            svc, agent="Codex", task_name="整合測試", pct=40, status="RUNNING",
+            device_name="PC-01", telegram_notifier=notify_via_bot,
+        )
+        self.assertEqual(len(bot.sent_messages), 0)
+
+        # WAIT should push Telegram notification WITH approval inline keyboard
+        status_reporter.report_status(
+            svc, agent="Antigravity", task_name="BIPV渲染確認", pct=50, status="WAIT",
+            device_name="PC-01", notes="請確認屋頂支架角度", telegram_notifier=notify_via_bot,
+        )
+        self.assertEqual(len(bot.sent_messages), 1)
+        self.assertIn("任務待確認", bot.sent_messages[0]["text"])
+        self.assertIn("BIPV渲染確認", bot.sent_messages[0]["text"])
+        self.assertIsNotNone(bot.sent_messages[0]["reply_markup"])
+
+        # DONE should push Telegram notification
+        status_reporter.report_status(
+            svc, agent="Codex", task_name="整合測試", pct=100, status="DONE",
+            device_name="PC-01", notes="全部測試通過", telegram_notifier=notify_via_bot,
+        )
+        self.assertEqual(len(bot.sent_messages), 2)
+        self.assertIn("任務完成", bot.sent_messages[1]["text"])
+        self.assertIn("(100%)", bot.sent_messages[1]["text"])
+
+        # ERROR should push Telegram notification with secret redaction
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123456789:SECRET_TOKEN_ABCDEF1234567890"}):
+            status_reporter.report_status(
+                svc, agent="Codex", task_name="建置腳本", pct=80, status="ERROR",
+                device_name="PC-02",
+                notes="失敗 token=123456789:SECRET_TOKEN_ABCDEF1234567890",
+                telegram_notifier=notify_via_bot,
+            )
+        self.assertEqual(len(bot.sent_messages), 3)
+        self.assertIn("任務異常", bot.sent_messages[2]["text"])
+        self.assertNotIn("SECRET_TOKEN_ABCDEF1234567890", bot.sent_messages[2]["text"])
+        self.assertIn("[REDACTED]", bot.sent_messages[2]["text"])
+
+    def test_only_pc01_starts_telegram_hub_listener(self):
+        env = {
+            "ENABLE_TELEGRAM_HUB": "true",
+            "TELEGRAM_BOT_TOKEN": "123456789:FAKE_TOKEN_FOR_OFFLINE_TEST_12345",
+            "TELEGRAM_CHAT_ID": ALLOWED_CHAT,
+            "TELEGRAM_ALLOWED_USER_ID": ALLOWED_USER,
+        }
+        started_devices = []
+
+        def fake_starter(device_name=None, rules_path=None, **kw):
+            started_devices.append(device_name)
+            return object()
+
+        with patch.dict(os.environ, env):
+            hub_pc01 = remote_worker.maybe_start_telegram_hub(device_name="PC-01", starter=fake_starter)
+            hub_pc02 = remote_worker.maybe_start_telegram_hub(device_name="PC-02", starter=fake_starter)
+
+        self.assertIsNotNone(hub_pc01)
+        self.assertIsNone(hub_pc02)
+        self.assertEqual(started_devices, ["PC-01"])
+
+        with patch.dict(os.environ, {**env, "ENABLE_TELEGRAM_HUB": "false"}):
+            self.assertIsNone(remote_worker.maybe_start_telegram_hub(device_name="PC-01", starter=fake_starter))
+
+    def test_worker_ownership_for_device_agent_brackets_and_done_error_notifications(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "WORKSPACE"
+            svc = FakeGoogleTasksService(["JARVIS_INBOX"])
+            inbox_id = svc.store["lists"][0]["id"]
+
+            t_pc01 = svc.tasks().insert(
+                inbox_id, {"title": "[PC-01 | Antigravity] 建立 BIPV 配置草圖", "notes": ""}
+            ).execute()
+            t_pc02 = svc.tasks().insert(
+                inbox_id, {"title": "[PC-02 | Codex] 整理專案結構", "notes": ""}
+            ).execute()
+            t_fail = svc.tasks().insert(
+                inbox_id, {"title": "[PC-01 | Codex] 觸發例外測試", "notes": ""}
+            ).execute()
+
+            # Ownership isolation check
+            own_1_on_1 = remote_worker.resolve_task_ownership(t_pc01, device_name="PC-01")
+            own_2_on_1 = remote_worker.resolve_task_ownership(t_pc02, device_name="PC-01")
+            own_2_on_2 = remote_worker.resolve_task_ownership(t_pc02, device_name="PC-02")
+            self.assertTrue(own_1_on_1["owned"])
+            self.assertEqual(own_1_on_1["prompt_title"], "ANTIGRAVITY: 建立 BIPV 配置草圖")
+            self.assertFalse(own_2_on_1["owned"])
+            self.assertTrue(own_2_on_2["owned"])
+            self.assertEqual(own_2_on_2["prompt_title"], "CODEX: 整理專案結構")
+
+            db = sqlite3.connect(":memory:")
+            self.addCleanup(db.close)
+            remote_worker.schema(db)
+            notifications = []
+
+            def fake_execute(which, intent, path):
+                if "例外測試" in intent:
+                    raise remote_worker.Review("模擬執行失敗")
+                return which, f"{which} 順利完成：{intent}"
+
+            with patch.dict(os.environ, {"FAST_EXPLICIT_PREFIX": "1"}):
+                remote_worker.process(
+                    db,
+                    svc.tasks(),
+                    inbox_id,
+                    t_pc01,
+                    classify=remote_worker.route,
+                    execute=fake_execute,
+                    publish=lambda _db: None,
+                    root=root,
+                    device_name="PC-01",
+                    telegram_notifier=lambda **kw: notifications.append(kw),
+                )
+                remote_worker.process(
+                    db,
+                    svc.tasks(),
+                    inbox_id,
+                    t_fail,
+                    classify=remote_worker.route,
+                    execute=fake_execute,
+                    publish=lambda _db: None,
+                    root=root,
+                    device_name="PC-01",
+                    telegram_notifier=lambda **kw: notifications.append(kw),
+                )
+
+            self.assertEqual(len(notifications), 2)
+            self.assertEqual(notifications[0]["status"], "DONE")
+            self.assertEqual(notifications[0]["agent"], "ANTIGRAVITY")
+            self.assertEqual(notifications[0]["device_name"], "PC-01")
+            self.assertEqual(notifications[1]["status"], "ERROR")
+            self.assertIn("模擬執行失敗", notifications[1]["notes"])
+
+    def test_telegram_bot_client_http_serialization_and_token_redaction(self):
+        captured = {}
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        def fake_opener(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["timeout"] = timeout
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return FakeResp(json.dumps({"ok": True, "result": {"message_id": 777}}).encode("utf-8"))
+
+        tok = "999888777:ABCDEF1234567890_TEST_TOKEN_XYZ"
+        client = telegram_hub.TelegramBotClient(token=tok, chat_id=ALLOWED_CHAT, opener=fake_opener)
+        res = client.send_message(
+            f"測試訊息含密鑰 {tok}",
+            reply_markup=telegram_hub.build_status_keyboard(include_pc02=False),
+        )
+        self.assertEqual(res["message_id"], 777)
+        self.assertTrue(captured["url"].endswith("/sendMessage"))
+        self.assertEqual(captured["body"]["chat_id"], ALLOWED_CHAT)
+        self.assertNotIn(tok, captured["body"]["text"])
+        self.assertIn("[REDACTED]", captured["body"]["text"])
+        self.assertIn("inline_keyboard", captured["body"]["reply_markup"])
+
+
+if __name__ == "__main__":
+    unittest.main()

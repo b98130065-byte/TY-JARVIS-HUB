@@ -16,6 +16,7 @@ DEFAULT_HEARTBEAT_INTERVAL_SEC = 300
 
 SECRET = re.compile(
     r'(?i)(?:sk-[\w-]{12,}|AIza[\w-]{15,}|github_pat_[\w_]{12,}|gh[pousr]_[\w]{12,}|'
+    r'\b\d{6,15}:[A-Za-z0-9_-]{20,}\b|'
     r'(?:authorization|api[_ -]?key|password|token)\s*[:=]\s*\S+)'
 )
 
@@ -43,6 +44,18 @@ STATUS_ICONS = {
 }
 
 DONE_STATUSES = {"DONE", "COMPLETED"}
+TELEGRAM_NOTIFY_STATUSES = {
+    "DONE",
+    "COMPLETED",
+    "PASS",
+    "WAIT",
+    "WAITING",
+    "APPROVAL",
+    "NEEDS_APPROVAL",
+    "ERROR",
+    "FAIL",
+    "FAILED",
+}
 
 
 class StatusError(Exception):
@@ -61,7 +74,7 @@ def env_load(root=None):
 
 def clean(s):
     s = "" if s is None else str(s)
-    for k in ("GEMINI_API_KEY", "OPENAI_API_KEY"):
+    for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "TELEGRAM_BOT_TOKEN"):
         if os.environ.get(k):
             s = s.replace(os.environ[k], "[REDACTED]")
     return SECRET.sub("[REDACTED]", s)
@@ -212,6 +225,45 @@ def send_heartbeat(svc, list_id=None, device_name=None, list_name=None, notes=No
     return svc.tasks().insert(tasklist=target_list_id, body=body).execute(num_retries=0)
 
 
+def _maybe_notify_telegram(
+    device_name,
+    agent,
+    task_name,
+    status,
+    pct=None,
+    notes=None,
+    telegram_notifier=None,
+):
+    norm_status = (status or "").strip().upper()
+    if norm_status not in TELEGRAM_NOTIFY_STATUSES:
+        return None
+    try:
+        if telegram_notifier is not None:
+            return telegram_notifier(
+                device_name=device_name,
+                agent=agent,
+                task_name=task_name,
+                status=norm_status,
+                pct=pct,
+                notes=notes,
+            )
+        import telegram_hub
+
+        if not telegram_hub.is_telegram_enabled():
+            return None
+        return telegram_hub.notify_task_status(
+            device_name=device_name,
+            agent=agent,
+            task_name=task_name,
+            status=norm_status,
+            pct=pct,
+            notes=notes,
+        )
+    except Exception as exc:
+        print(f"TELEGRAM NOTIFY WARN ({type(exc).__name__})", flush=True)
+        return None
+
+
 def report_status(
     svc,
     agent,
@@ -224,6 +276,8 @@ def report_status(
     icon=None,
     notes=None,
     status_task_id=None,
+    notify_telegram=True,
+    telegram_notifier=None,
 ):
     dev = get_device_name(device_name)
     ag = (agent or "AGENT").strip() or "AGENT"
@@ -256,10 +310,23 @@ def report_status(
                 break
 
     if target_task_id:
-        return svc.tasks().patch(
+        res = svc.tasks().patch(
             tasklist=target_list_id, task=target_task_id, body=body
         ).execute(num_retries=0)
-    return svc.tasks().insert(tasklist=target_list_id, body=body).execute(num_retries=0)
+    else:
+        res = svc.tasks().insert(tasklist=target_list_id, body=body).execute(num_retries=0)
+
+    if notify_telegram:
+        _maybe_notify_telegram(
+            device_name=dev,
+            agent=ag,
+            task_name=tk,
+            status=norm_status,
+            pct=clamp_pct(pct, status=norm_status),
+            notes=safe_notes,
+            telegram_notifier=telegram_notifier,
+        )
+    return res
 
 
 def report_agent_status(
@@ -275,6 +342,8 @@ def report_agent_status(
     notes=None,
     status_task_id=None,
     task_name=None,
+    notify_telegram=True,
+    telegram_notifier=None,
 ):
     client = svc if svc is not None else connect()
     resolved_task = task if task is not None else (task_name or "TASK")
@@ -290,6 +359,8 @@ def report_agent_status(
         icon=icon,
         notes=notes,
         status_task_id=status_task_id,
+        notify_telegram=notify_telegram,
+        telegram_notifier=telegram_notifier,
     )
 
 

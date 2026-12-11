@@ -19,6 +19,7 @@ import unicodedata
 
 import codexhost_bridge
 import status_reporter
+import telegram_hub
 
 
 ROOT = Path(__file__).resolve().parent
@@ -36,11 +37,15 @@ CMD_RECEIPT_MARKER = "【TY JARVIS CMD 執行回執】"
 ROUTES = {"ANTIGRAVITY", "CODEX", "GPT", "PIPELINE", "REVIEW"}
 HEADER = "# TY JARVIS 共用記憶\n\n> 本機記錄，禁止 Git 上傳。結果僅供審閱，不代表人工驗收。\n"
 WORKSPACE_MD_HEADER = "# TY JARVIS WORKSPACE 動態限制條件\n\n> 由雙向控制指令 `[CMD | ... | UPDATE]` 自動追加，僅供本機工作區參考。\n"
-SECRET = re.compile(r'(?i)(?:sk-[\w-]{12,}|AIza[\w-]{15,}|github_pat_[\w_]{12,}|gh[pousr]_[\w]{12,}|(?:authorization|api[_ -]?key|password|token)\s*[:=]\s*\S+)')
+SECRET = re.compile(r'(?i)(?:sk-[\w-]{12,}|AIza[\w-]{15,}|github_pat_[\w_]{12,}|gh[pousr]_[\w]{12,}|\b\d{6,15}:[A-Za-z0-9_-]{20,}\b|(?:authorization|api[_ -]?key|password|token)\s*[:=]\s*\S+)')
 DENIED = re.compile(r'(?i)(?:\b(?:EMS|SCADA|HONYEMS|SQL|PC-02)\b|生產設備|正式系統|憑證|密碼|credentials\.json|token\.json|\.env\b)')
 CLI_DENIAL = re.compile(r'(?i)authentication required|permission denied|approval required|not authenticated|please log in|access denied|sandbox.{0,20}(?:unavailable|disabled)')
 CMD_RE = re.compile(r"^\[\s*CMD\s*\|\s*([^|\]]+?)\s*\|\s*([^|\]]+?)(?:\s*\|\s*([^\]]+?))?\s*\](.*)$", re.IGNORECASE)
 CODEXHOST_PREFIX_RE = re.compile(r"^\[\s*(?:(?P<device>[^|\]]+?)\s*\|\s*)?CodexHost\s*\](?P<rest>.*)$", re.IGNORECASE)
+DEVICE_AGENT_PREFIX_RE = re.compile(
+    r"^\[\s*(?P<device>[A-Z0-9][A-Z0-9_-]{0,31})\s*\|\s*(?P<agent>ANTIGRAVITY|CODEX|GPT|PIPELINE)\s*\](?P<rest>.*)$",
+    re.IGNORECASE,
+)
 DEVICE_PREFIX_RE = re.compile(r"^\[\s*(?P<device>[A-Z0-9][A-Z0-9_-]{0,31})\s*\](?P<rest>.*)$", re.IGNORECASE)
 _CURRENT_TASK_META = contextvars.ContextVar("_CURRENT_TASK_META", default=None)
 _LOG_LOCK = threading.Lock()
@@ -66,7 +71,7 @@ def env_load():
 
 
 def clean(s):
-    for k in ("GEMINI_API_KEY", "OPENAI_API_KEY"):
+    for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "TELEGRAM_BOT_TOKEN"):
         if os.environ.get(k):
             s = s.replace(os.environ[k], "[REDACTED]")
     return SECRET.sub("[REDACTED]", s)
@@ -526,6 +531,16 @@ def resolve_task_ownership(task, device_name=None):
 
     if isinstance(task, dict):
         title = unicodedata.normalize("NFKC", task.get("title", "")).strip()
+        m_da = DEVICE_AGENT_PREFIX_RE.match(title)
+        if m_da:
+            dev_tag = m_da.group("device").strip().upper()
+            agent_tag = m_da.group("agent").strip().upper()
+            if dev_tag not in {"CODEXHOST", "CMD", "HB"}:
+                local_dev = status_reporter.get_device_name(device_name).upper()
+                owned = dev_tag in {local_dev, "ALL"}
+                rest = (m_da.group("rest") or "").strip()
+                prompt_title = f"{agent_tag}: {rest}" if rest else agent_tag
+                return {"owned": owned, "kind": "NORMAL", "prompt_title": prompt_title}
         m = DEVICE_PREFIX_RE.match(title)
         if m:
             dev_tag = m.group("device").strip().upper()
@@ -773,13 +788,14 @@ def execute_cmd_action(
     task,
     device_name=None,
     root=None,
-    killer=terminate_pid,
+    killer=None,
     thread_canceller=None,
     interaction_answerer=None,
 ):
     dev = status_reporter.get_device_name(device_name)
     action = cmd_info["action"]
     stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    kill_fn = killer or terminate_pid
     cancel_thread = thread_canceller or codexhost_bridge.cancel_codexhost_thread
     answer_interaction = interaction_answerer or codexhost_bridge.answer_codexhost_interaction
 
@@ -803,7 +819,7 @@ def execute_cmd_action(
                 tid = str(entry.get("thread_id", "") or "")
                 if (pid, tid) in matched_keys:
                     if pid > 0:
-                        ok, detail = killer(pid)
+                        ok, detail = kill_fn(pid)
                         stopped.append(f"{pid}({'OK' if ok else detail})")
                     if tid:
                         ok_t, detail_t = cancel_thread(tid)
@@ -1068,7 +1084,60 @@ def maybe_send_heartbeat(
     return list_id, current, True
 
 
-def process(db, api, list_id, task, classify=route, execute=dispatch, publish=thread_safe_log, root=None, device_name=None):
+def _notify_telegram_task_event(
+    status,
+    agent,
+    task_name,
+    pct=None,
+    notes=None,
+    device_name=None,
+    telegram_notifier=None,
+):
+    try:
+        if telegram_notifier is not None:
+            return telegram_notifier(
+                device_name=status_reporter.get_device_name(device_name),
+                agent=agent,
+                task_name=task_name,
+                status=status,
+                pct=pct,
+                notes=notes,
+            )
+        if not telegram_hub.is_telegram_enabled():
+            return None
+        return telegram_hub.notify_task_status(
+            device_name=status_reporter.get_device_name(device_name),
+            agent=agent,
+            task_name=task_name,
+            status=status,
+            pct=pct,
+            notes=notes,
+        )
+    except Exception as exc:
+        print(f"TELEGRAM NOTIFY WARN ({type(exc).__name__})", flush=True)
+        return None
+
+
+def maybe_start_telegram_hub(device_name=None, rules_path=None, starter=None, **hub_kwargs):
+    dev = status_reporter.get_device_name(device_name)
+    if not telegram_hub.should_start_hub_listener(device_name=dev, rules_path=rules_path):
+        return None
+    start_fn = starter or telegram_hub.start_telegram_hub_thread
+    return start_fn(device_name=dev, rules_path=rules_path, **hub_kwargs)
+
+
+def process(
+    db,
+    api,
+    list_id,
+    task,
+    classify=route,
+    execute=dispatch,
+    publish=thread_safe_log,
+    root=None,
+    device_name=None,
+    telegram_notifier=None,
+):
     if task.get("status") != "needsAction" or not task.get("id"):
         return
     if parse_cmd_task(task) is not None:
@@ -1119,9 +1188,19 @@ def process(db, api, list_id, task, classify=route, execute=dispatch, publish=th
             if not result:
                 raise Review("empty backend result")
         except Exception as exc:
-            db.execute("UPDATE jobs SET state='REVIEW', failure=? WHERE token=?", (clean(str(exc))[:300] if isinstance(exc, (Review, Unavailable)) else type(exc).__name__, token))
+            failure_text = clean(str(exc))[:300] if isinstance(exc, (Review, Unavailable)) else type(exc).__name__
+            db.execute("UPDATE jobs SET state='REVIEW', failure=? WHERE token=?", (failure_text, token))
             db.commit()
             print(f"REVIEW {token[:12]}: {type(exc).__name__}", flush=True)
+            _notify_telegram_task_event(
+                status="ERROR",
+                agent="WORKER",
+                task_name=task.get("title") or token[:8],
+                pct=0,
+                notes=failure_text,
+                device_name=device_name,
+                telegram_notifier=telegram_notifier,
+            )
             return
         finally:
             _CURRENT_TASK_META.reset(ctx_token)
@@ -1131,7 +1210,18 @@ def process(db, api, list_id, task, classify=route, execute=dispatch, publish=th
         row = ("READY_ACK", fresh_rev, engine, result)
     if row[0] != "READY_ACK":
         return
-    acknowledge(db, api, list_id, task["id"], token, row, publish)
+    acknowledge(
+        db,
+        api,
+        list_id,
+        task["id"],
+        token,
+        row,
+        publish,
+        task_title=task.get("title", ""),
+        device_name=device_name,
+        telegram_notifier=telegram_notifier,
+    )
 
 
 def notes_with_result(notes, token, engine, result):
@@ -1147,11 +1237,24 @@ def notes_with_result(notes, token, engine, result):
     return prefix + (safe if len(safe) <= room else safe[:room - 1] + "…")
 
 
-def acknowledge(db, api, list_id, task_id, token, row, publish):
+def acknowledge(
+    db,
+    api,
+    list_id,
+    task_id,
+    token,
+    row,
+    publish,
+    task_title="",
+    device_name=None,
+    telegram_notifier=None,
+):
     _, rev, engine, result = row
     publish(db)
+    resolved_title = task_title
     try:
         live = api.get(tasklist=list_id, task=task_id).execute(num_retries=0)
+        resolved_title = resolved_title or live.get("title", "")
         marker = f"{RESULT_MARKER} [{token}]"
         if live.get("deleted"):
             state = "STALE"
@@ -1175,6 +1278,16 @@ def acknowledge(db, api, list_id, task_id, token, row, publish):
         state = "STALE"
     db.execute("UPDATE jobs SET state=? WHERE token=?", (state, token))
     db.commit()
+    if state == "DONE":
+        _notify_telegram_task_event(
+            status="DONE",
+            agent=engine or "WORKER",
+            task_name=resolved_title or token[:8],
+            pct=100,
+            notes=result[:260],
+            device_name=device_name,
+            telegram_notifier=telegram_notifier,
+        )
 
 
 def reconcile(db, api, list_id, publish=thread_safe_log):
@@ -1256,7 +1369,9 @@ def self_test():
         return run, calls
 
     with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
-        "JARVIS_EXEC_MODE": "workspace-write", "OPENAI_API_KEY": "mock-secret"
+        "JARVIS_EXEC_MODE": "workspace-write",
+        "OPENAI_API_KEY": "mock-secret",
+        "ENABLE_TELEGRAM_HUB": "false",
     }):
         root = Path(temp) / "workspace"
         one = job_dir("a" * 64, root)
@@ -1369,6 +1484,12 @@ def main():
         last_heartbeat_ts = None
         delay = POLL
         bg = BackgroundTaskManager()
+        tg_hub = None
+        if not a.once:
+            try:
+                tg_hub = maybe_start_telegram_hub(device_name=device_name)
+            except Exception as tg_exc:
+                print(f"telegram hub start skipped ({type(tg_exc).__name__})", flush=True)
         try:
             while True:
                 try:
@@ -1413,6 +1534,8 @@ def main():
                     break
                 time.sleep(delay)
         finally:
+            if tg_hub is not None:
+                tg_hub.stop()
             bg.shutdown(wait=a.once)
 
 
