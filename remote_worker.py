@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -350,6 +351,27 @@ def auto_git_sync_interval():
         return 120
 
 
+def _resolve_git_exe():
+    override = os.environ.get("JARVIS_GIT_EXE", "").strip()
+    if override and Path(override).is_file():
+        return str(Path(override).resolve())
+    found = shutil.which("git")
+    if found:
+        return found
+    if os.name == "nt":
+        candidates = (
+            r"C:\Program Files\Git\cmd\git.exe",
+            r"C:\Program Files (x86)\Git\cmd\git.exe",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git\cmd\git.exe",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git\cmd\git.exe",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git\cmd\git.exe",
+        )
+        for cand in candidates:
+            if Path(cand).is_file():
+                return cand
+    return "git"
+
+
 def _run_git_cmd(args, cwd, runner=None, timeout=20):
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -366,7 +388,8 @@ def _run_git_cmd(args, cwd, runner=None, timeout=20):
     if os.name == "nt" and runner is None:
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     run_fn = runner or subprocess.run
-    return run_fn(["git", *args], **kwargs)
+    git_bin = "git" if runner is not None else _resolve_git_exe()
+    return run_fn([git_bin, *args], **kwargs)
 
 
 def maybe_auto_git_sync(
