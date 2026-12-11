@@ -1374,6 +1374,16 @@ def process(
             db.commit()
             print(f"REVIEW {token[:12]}: {type(exc).__name__}", flush=True)
             if cur.rowcount > 0:
+                try:
+                    status_reporter.record_quota_usage(
+                        agent="WORKER",
+                        status="ERROR",
+                        rate_limited=("429" in failure_text or "ratelimit" in failure_text.lower()),
+                        work_root=root,
+                        device_name=device_name,
+                    )
+                except Exception:
+                    pass
                 _notify_telegram_task_event(
                     status="ERROR",
                     agent="WORKER",
@@ -1404,6 +1414,7 @@ def process(
         task_title=task.get("title", ""),
         device_name=device_name,
         telegram_notifier=telegram_notifier,
+        root=root,
     )
 
 
@@ -1431,6 +1442,7 @@ def acknowledge(
     task_title="",
     device_name=None,
     telegram_notifier=None,
+    root=None,
 ):
     _, rev, engine, result = row
     should_notify = False
@@ -1477,6 +1489,15 @@ def acknowledge(
             db.execute("UPDATE jobs SET state=? WHERE token=?", (state, token))
         db.commit()
     if should_notify:
+        try:
+            status_reporter.record_quota_usage(
+                agent=engine or "WORKER",
+                status="DONE",
+                work_root=root,
+                device_name=device_name,
+            )
+        except Exception:
+            pass
         _notify_telegram_task_event(
             status="DONE",
             agent=engine or "WORKER",

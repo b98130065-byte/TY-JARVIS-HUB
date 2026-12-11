@@ -426,13 +426,16 @@ def build_dispatch_confirmation_card(decision, task_id=None):
 def build_status_card(snapshot):
     devices = snapshot.get("devices") or ["PC-01", "PC-02"]
     heartbeats = snapshot.get("heartbeats") or {}
+    quotas = snapshot.get("quotas") or {}
     running_by_dev = snapshot.get("running") or {}
     checked_at = snapshot.get("checked_at") or dt.datetime.now().strftime("%H:%M:%S")
 
     lines = [f"📊 TY-JARVIS 雙機即時狀態看板（{checked_at}）"]
     for dev in devices:
         hb = heartbeats.get(dev) or "⚪ 尚未偵測到在線心跳"
+        q_info = quotas.get(dev) or "尚未回報"
         lines.append(f"\n🖥️ {dev}：{redact_secrets(hb)}")
+        lines.append(f"  📊 Antigravity 流量：{redact_secrets(q_info)}")
         tasks = running_by_dev.get(dev) or []
         if not tasks:
             lines.append("  • 執行中任務：無（待命中）")
@@ -442,7 +445,15 @@ def build_status_card(snapshot):
     return "\n".join(lines)
 
 
-def format_status_notification(device_name, agent, task_name, status, pct=None, notes=None):
+def format_status_notification(
+    device_name,
+    agent,
+    task_name,
+    status,
+    pct=None,
+    notes=None,
+    quota_info=None,
+):
     dev = status_reporter.get_device_name(device_name)
     ag = (agent or "AGENT").strip() or "AGENT"
     tk = redact_secrets(task_name or "TASK").strip().replace("\r", " ").replace("\n", " ")[:160]
@@ -470,6 +481,8 @@ def format_status_notification(device_name, agent, task_name, status, pct=None, 
             safe_notes = safe_notes[:349] + "…"
         if safe_notes:
             lines.append(f"• 摘要：{safe_notes}")
+    if norm in {"DONE", "COMPLETED", "PASS"} and quota_info:
+        lines.append(f"📊 Antigravity 流量：{redact_secrets(quota_info)}")
     return "\n".join(lines)
 
 
@@ -671,6 +684,7 @@ def notify_task_status(
     task_id=None,
     dedup=True,
     dedup_store_path=None,
+    quota_info=None,
 ):
     injected_client = client
     if client is None:
@@ -693,6 +707,13 @@ def notify_task_status(
                 store[key] = now_ts
             _save_notify_dedup_store(store, store_path)
 
+    resolved_quota = quota_info
+    if resolved_quota is None and norm in {"DONE", "COMPLETED", "PASS"}:
+        try:
+            resolved_quota = status_reporter.get_antigravity_quota(device_name=device_name)
+        except Exception:
+            resolved_quota = None
+
     text = format_status_notification(
         device_name=device_name,
         agent=agent,
@@ -700,6 +721,7 @@ def notify_task_status(
         status=norm,
         pct=pct,
         notes=notes,
+        quota_info=resolved_quota,
     )
     reply_markup = (
         build_wait_keyboard(device_name=device_name)
@@ -760,6 +782,7 @@ def default_collect_status_snapshot(svc=None, work_root=None, rules_path=None):
     rules = load_routing_rules(rules_path)
     devices = [normalize_device(d, rules) for d in (rules.get("devices") or ["PC-01", "PC-02"])]
     heartbeats = {}
+    quotas = {}
     running = {d: [] for d in devices}
 
     # 1) Read dual-PC status board from Google Tasks JARVIS_STATUS
@@ -782,6 +805,9 @@ def default_collect_status_snapshot(svc=None, work_root=None, rules_path=None):
             if m_hb:
                 dev = normalize_device(m_hb.group(1), rules)
                 heartbeats[dev] = m_hb.group(2).strip()
+                q_info = status_reporter.parse_quota_info_from_notes(item.get("notes"))
+                if q_info:
+                    quotas[dev] = q_info
                 if dev not in devices:
                     devices.append(dev)
                     running.setdefault(dev, [])
@@ -816,9 +842,19 @@ def default_collect_status_snapshot(svc=None, work_root=None, rules_path=None):
         except (OSError, ValueError, TypeError):
             pass
 
+    local_dev = normalize_device(status_reporter.get_device_name(), rules)
+    if local_dev not in quotas:
+        try:
+            quotas[local_dev] = status_reporter.get_antigravity_quota(
+                work_root=work_root, device_name=local_dev
+            )
+        except Exception:
+            pass
+
     return {
         "devices": devices,
         "heartbeats": heartbeats,
+        "quotas": quotas,
         "running": running,
         "checked_at": dt.datetime.now().strftime("%H:%M:%S"),
     }

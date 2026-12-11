@@ -1,13 +1,21 @@
 import argparse
 import datetime as dt
+import json
 import os
 from pathlib import Path
 import re
+import sqlite3
+import subprocess
 import sys
+import threading
 import time
 
 
 ROOT = Path(__file__).resolve().parent
+WORK = ROOT / "WORKSPACE"
+DEFAULT_QUOTA_CACHE_PATH = WORK / "quota_cache.json"
+QUOTA_INFO_PREFIX = "quota_info:"
+_QUOTA_LOCK = threading.Lock()
 SCOPES = ["https://www.googleapis.com/auth/tasks"]
 NOTE_LIMIT = 2500
 DEFAULT_DEVICE_NAME = "PC-01"
@@ -195,13 +203,382 @@ def _match_status_task(title, device_name, agent, task_name):
     )
 
 
-def send_heartbeat(svc, list_id=None, device_name=None, list_name=None, notes=None, now=None):
+def quota_cache_path(work_root=None):
+    base = WORK if work_root is None else Path(work_root)
+    return base / "quota_cache.json"
+
+
+def _format_reset_time(raw_reset):
+    if raw_reset is None:
+        return ""
+    text = str(raw_reset).strip()
+    if not text:
+        return ""
+    if re.fullmatch(r"\d{1,2}:\d{2}", text):
+        return text
+    try:
+        iso = text.replace("Z", "+00:00")
+        parsed = dt.datetime.fromisoformat(iso)
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone()
+        return parsed.strftime("%H:%M")
+    except ValueError:
+        pass
+    m_hm = re.search(r"\b(\d{1,2}:\d{2})\b", text)
+    if m_hm:
+        return m_hm.group(1)
+    return clean(text)[:24]
+
+
+def _extract_pct_value(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(str(val).strip().rstrip("%"))
+    except ValueError:
+        return None
+    if 0.0 <= num <= 1.0 and "." in str(val):
+        num *= 100.0
+    return max(0, min(100, int(round(num))))
+
+
+def _format_quota_from_payload(data):
+    if not isinstance(data, dict):
+        return None
+    nested = None
+    for k in ("quota", "usage", "antigravity", "credits"):
+        if isinstance(data.get(k), dict):
+            nested = data[k]
+            break
+    src = nested if nested is not None else data
+
+    direct = src.get("quota_info") or src.get("summary")
+    if isinstance(direct, str) and direct.strip():
+        return clean(direct).strip()[:120]
+
+    pct = None
+    for key in ("remaining_pct", "remainingPercent", "quota_remaining_pct", "remaining_percent", "percent_remaining"):
+        if key in src:
+            pct = _extract_pct_value(src.get(key))
+            if pct is not None:
+                break
+    if pct is None and "remaining_fraction" in src:
+        try:
+            frac = float(src["remaining_fraction"])
+            pct = max(0, min(100, int(round(frac * 100))))
+        except (TypeError, ValueError):
+            pct = None
+    if pct is None:
+        limit_val = src.get("limit") or src.get("total") or src.get("quota_limit")
+        rem_val = src.get("remaining") or src.get("left")
+        used_val = src.get("used")
+        try:
+            lim = float(limit_val) if limit_val is not None else 0.0
+            if lim > 0:
+                if rem_val is not None:
+                    pct = max(0, min(100, int(round((float(rem_val) / lim) * 100))))
+                elif used_val is not None:
+                    pct = max(0, min(100, int(round(((lim - float(used_val)) / lim) * 100))))
+        except (TypeError, ValueError):
+            pct = None
+
+    if pct is None:
+        return None
+
+    reset_raw = (
+        src.get("reset_at")
+        or src.get("resetAt")
+        or src.get("reset_time")
+        or src.get("resetTime")
+        or data.get("reset_at")
+        or data.get("resetAt")
+    )
+    reset_str = _format_reset_time(reset_raw)
+    if reset_str:
+        return f"剩餘 {pct}%（重置：{reset_str}）"
+    return f"剩餘 {pct}%"
+
+
+def _parse_quota_from_cli_text(text):
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        formatted = _format_quota_from_payload(parsed)
+        if formatted:
+            return formatted
+    except ValueError:
+        pass
+    m_pct = re.search(
+        r"(?:remaining|quota|剩餘)[^\d%]{0,16}(\d{1,3})\s*%|(\d{1,3})\s*%\s*(?:remaining|left|剩餘)",
+        raw,
+        re.IGNORECASE,
+    )
+    if not m_pct:
+        return None
+    pct = max(0, min(100, int(m_pct.group(1) or m_pct.group(2))))
+    m_reset = re.search(r"(?:reset(?:s)?(?:\s+at)?|重置)\s*[:：]?\s*([0-9T:\-+Z/ ]{4,25})", raw, re.IGNORECASE)
+    reset_str = _format_reset_time(m_reset.group(1).strip()) if m_reset else ""
+    if reset_str:
+        return f"剩餘 {pct}%（重置：{reset_str}）"
+    return f"剩餘 {pct}%"
+
+
+def _candidate_quota_files(quota_file=None, work_root=None):
+    paths = []
+    if quota_file is not None:
+        paths.append(Path(quota_file))
+    env_file = os.environ.get("ANTIGRAVITY_QUOTA_FILE", "").strip()
+    if env_file:
+        paths.append(Path(env_file))
+    paths.append(quota_cache_path(work_root))
+    if quota_file is None:
+        appdata = os.environ.get("APPDATA", "").strip()
+        localappdata = os.environ.get("LOCALAPPDATA", "").strip()
+        home = Path.home()
+        if appdata:
+            paths.append(Path(appdata) / "Antigravity" / "quota.json")
+        if localappdata:
+            paths.append(Path(localappdata) / "Antigravity" / "quota.json")
+        paths.append(home / ".antigravity" / "quota.json")
+        paths.append(home / ".gemini" / "antigravity" / "quota.json")
+    return paths
+
+
+def _probe_antigravity_cli_quota(exe_path=None, runner=None):
+    raw_exe = (exe_path if exe_path is not None else os.environ.get("JARVIS_AGY_EXE", "")).strip()
+    if not raw_exe:
+        return None
+    p = Path(raw_exe)
+    if runner is None and (not p.is_absolute() or p.suffix.lower() != ".exe" or not p.is_file()):
+        return None
+    run_fn = runner or subprocess.run
+    kwargs = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 5,
+        "check": False,
+    }
+    if os.name == "nt" and runner is None:
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    for subcmd in (["quota", "--format", "json"], ["status", "--format", "json"], ["quota"]):
+        try:
+            res = run_fn([str(p), *subcmd], **kwargs)
+        except Exception:
+            return None
+        if res.returncode == 0:
+            parsed = _parse_quota_from_cli_text(res.stdout)
+            if parsed:
+                return parsed
+    return None
+
+
+def _load_quota_cache(work_root=None):
+    path = quota_cache_path(work_root)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _save_quota_cache(data, work_root=None):
+    path = quota_cache_path(work_root)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def record_quota_usage(
+    agent=None,
+    status="DONE",
+    rate_limited=False,
+    work_root=None,
+    device_name=None,
+    now=None,
+):
+    ts = dt.datetime.now() if now is None else now
+    today = ts.strftime("%Y-%m-%d")
+    dev = get_device_name(device_name)
+    norm_status = (status or "DONE").strip().upper()
+    with _QUOTA_LOCK:
+        data = _load_quota_cache(work_root)
+        if data.get("date") != today:
+            data = {
+                "date": today,
+                "device": dev,
+                "today_calls": 0,
+                "today_done": 0,
+                "today_errors": 0,
+                "today_rate_limits": 0,
+            }
+        data["device"] = dev
+        data["today_calls"] = int(data.get("today_calls", 0)) + 1
+        if norm_status in DONE_STATUSES or norm_status == "PASS":
+            data["today_done"] = int(data.get("today_done", 0)) + 1
+        elif norm_status in {"ERROR", "FAIL", "FAILED", "REVIEW"}:
+            data["today_errors"] = int(data.get("today_errors", 0)) + 1
+        if rate_limited:
+            data["today_rate_limits"] = int(data.get("today_rate_limits", 0)) + 1
+        if agent:
+            data["last_agent"] = str(agent).strip()
+        data["updated_at"] = ts.isoformat(timespec="seconds")
+        _save_quota_cache(data, work_root)
+        return data
+
+
+def _count_sqlite_today_jobs(work_root, today_str):
+    db_path = (WORK if work_root is None else Path(work_root)) / "worker.sqlite3"
+    if not db_path.is_file():
+        return 0, 0, 0
+    try:
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2) as conn:
+            rows = conn.execute(
+                "SELECT state, failure FROM jobs WHERE stamp LIKE ?", (f"{today_str}%",)
+            ).fetchall()
+        total = len(rows)
+        errors = sum(1 for st, _ in rows if st == "REVIEW")
+        rate_limits = sum(
+            1 for _, fail in rows if fail and ("429" in str(fail) or "ratelimit" in str(fail).lower())
+        )
+        return total, errors, rate_limits
+    except Exception:
+        return 0, 0, 0
+
+
+def get_antigravity_quota(
+    work_root=None,
+    device_name=None,
+    quota_file=None,
+    cli_runner=None,
+    now=None,
+):
+    ts = dt.datetime.now() if now is None else now
+    today = ts.strftime("%Y-%m-%d")
+
+    # 1) Explicit env override / numeric remaining pct
+    env_direct = os.environ.get("ANTIGRAVITY_QUOTA_INFO", "").strip()
+    if env_direct:
+        return clean(env_direct)[:120]
+    env_pct = os.environ.get("ANTIGRAVITY_QUOTA_REMAINING_PCT", "").strip()
+    if env_pct:
+        parsed_env = _format_quota_from_payload(
+            {
+                "remaining_pct": env_pct,
+                "reset_at": os.environ.get("ANTIGRAVITY_QUOTA_RESET_AT", "").strip(),
+            }
+        )
+        if parsed_env:
+            return parsed_env
+
+    # 2) Structured local quota files (custom file, WORKSPACE/quota_cache.json, or Antigravity state files)
+    for cand in _candidate_quota_files(quota_file=quota_file, work_root=work_root):
+        try:
+            if not cand.is_file():
+                continue
+            payload = json.loads(cand.read_text(encoding="utf-8-sig"))
+            formatted = _format_quota_from_payload(payload)
+            if formatted:
+                return formatted
+        except (OSError, ValueError, TypeError):
+            continue
+
+    # 3) Antigravity CLI status/quota output parsing (when agy.exe is configured)
+    cli_quota = _probe_antigravity_cli_quota(runner=cli_runner)
+    if cli_quota:
+        return cli_quota
+
+    # 4) Fallback: local daily usage counter (WORKSPACE/quota_cache.json + worker.sqlite3)
+    cache = _load_quota_cache(work_root)
+    if cache.get("date") == today:
+        calls = int(cache.get("today_calls", 0))
+        errors = int(cache.get("today_errors", 0))
+        rate_limits = int(cache.get("today_rate_limits", 0))
+    else:
+        calls, errors, rate_limits = _count_sqlite_today_jobs(work_root, today)
+
+    raw_limit = os.environ.get("ANTIGRAVITY_DAILY_QUOTA_LIMIT", "").strip()
+    daily_limit = 0
+    if raw_limit:
+        try:
+            daily_limit = max(0, int(raw_limit))
+        except ValueError:
+            daily_limit = 0
+    if daily_limit == 0 and isinstance(cache.get("daily_limit"), int) and cache["daily_limit"] > 0:
+        daily_limit = cache["daily_limit"]
+
+    if rate_limits > 0:
+        health = f"⚠️ 觸發限流 {rate_limits} 次"
+    elif errors > 0:
+        health = f"⚠️ 異常 {errors} 次"
+    elif calls > 0:
+        health = "狀態正常"
+    else:
+        health = "待命中"
+
+    if daily_limit > 0:
+        rem_pct = max(0, min(100, int(round((1.0 - (calls / daily_limit)) * 100))))
+        return f"剩餘 {rem_pct}%（今日 {calls}/{daily_limit} 次｜{health}）"
+    return f"今日已派發 {calls} 次｜{health}"
+
+
+def parse_quota_info_from_notes(notes):
+    if not notes:
+        return None
+    for line in str(notes).splitlines():
+        m = re.match(r"^\s*quota_info\s*[:：]\s*(.+?)\s*$", line, re.IGNORECASE)
+        if m:
+            val = clean(m.group(1)).strip()
+            if val:
+                return val[:160]
+    return None
+
+
+def build_heartbeat_notes(notes=None, quota_info=None):
+    lines = []
+    if notes:
+        for line in str(notes).splitlines():
+            if not re.match(r"^\s*quota_info\s*[:：]", line, re.IGNORECASE):
+                lines.append(line)
+    if quota_info:
+        lines.append(f"{QUOTA_INFO_PREFIX} {clean(quota_info).strip()}")
+    if not lines:
+        return None
+    return sanitize_notes("\n".join(lines))
+
+
+def send_heartbeat(
+    svc,
+    list_id=None,
+    device_name=None,
+    list_name=None,
+    notes=None,
+    now=None,
+    quota_info=None,
+    include_quota=True,
+    work_root=None,
+):
     dev = get_device_name(device_name)
     target_list_id = list_id or ensure_status_list(svc, list_name=list_name, create_if_missing=True)
     prefix = f"[HB | {dev}]"
     title = format_heartbeat_title(dev, now=now)
     body = {"title": title, "status": "needsAction"}
-    safe_notes = sanitize_notes(notes)
+    resolved_quota = quota_info
+    if include_quota and resolved_quota is None:
+        try:
+            resolved_quota = get_antigravity_quota(work_root=work_root, device_name=dev, now=now)
+        except Exception:
+            resolved_quota = None
+    safe_notes = build_heartbeat_notes(notes=notes, quota_info=resolved_quota)
     if safe_notes is not None:
         body["notes"] = safe_notes
 
@@ -465,7 +842,9 @@ def main(argv=None):
             list_name=args.list_name,
             notes=args.notes,
         )
-        print(f"PING OK: id={res.get('id')} title={res.get('title')}", flush=True)
+        quota_val = parse_quota_info_from_notes(res.get("notes")) or ""
+        q_suffix = f" quota={quota_val}" if quota_val else ""
+        print(f"PING OK: id={res.get('id')} title={res.get('title')}{q_suffix}", flush=True)
         return res
 
     if args.mode == "daemon":

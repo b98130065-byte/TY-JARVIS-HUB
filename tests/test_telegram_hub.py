@@ -867,6 +867,159 @@ class TestTelegramNotificationsAndWorkerIntegration(unittest.TestCase):
             )
             self.assertEqual(len(bot.sent_messages), 2)
 
+    def test_antigravity_quota_parsing_cli_env_and_local_counter_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp) / "WORKSPACE"
+            work_root.mkdir(parents=True, exist_ok=True)
+            fixed_now = dt.datetime(2026, 12, 11, 16, 25, 0)
+
+            # 1) Structured local quota JSON file
+            qfile = Path(tmp) / "quota.json"
+            qfile.write_text(json.dumps({"remaining_pct": 82, "reset_at": "18:00"}), encoding="utf-8")
+            with patch.dict(os.environ, {"ANTIGRAVITY_QUOTA_INFO": "", "ANTIGRAVITY_QUOTA_REMAINING_PCT": ""}):
+                self.assertEqual(
+                    status_reporter.get_antigravity_quota(work_root=work_root, quota_file=qfile, now=fixed_now),
+                    "剩餘 82%（重置：18:00）",
+                )
+
+            # 2) Antigravity CLI text/JSON parsing
+            class _CP:
+                def __init__(self, stdout, returncode=0):
+                    self.stdout = stdout
+                    self.returncode = returncode
+
+            fake_agy = Path(tmp) / "agy.exe"
+            fake_agy.write_bytes(b"MZ")
+            with patch.dict(
+                os.environ,
+                {
+                    "JARVIS_AGY_EXE": str(fake_agy),
+                    "ANTIGRAVITY_QUOTA_INFO": "",
+                    "ANTIGRAVITY_QUOTA_REMAINING_PCT": "",
+                    "ANTIGRAVITY_QUOTA_FILE": "",
+                },
+            ):
+                cli_res = status_reporter.get_antigravity_quota(
+                    work_root=work_root,
+                    quota_file=Path(tmp) / "nonexistent.json",
+                    cli_runner=lambda cmd, **kw: _CP("Antigravity Quota: 74% remaining (resets at 20:30)"),
+                    now=fixed_now,
+                )
+                self.assertEqual(cli_res, "剩餘 74%（重置：20:30）")
+
+            # 3) Env var remaining pct + reset time
+            with patch.dict(
+                os.environ,
+                {
+                    "ANTIGRAVITY_QUOTA_INFO": "",
+                    "ANTIGRAVITY_QUOTA_REMAINING_PCT": "65",
+                    "ANTIGRAVITY_QUOTA_RESET_AT": "22:00",
+                },
+            ):
+                self.assertEqual(
+                    status_reporter.get_antigravity_quota(work_root=work_root, now=fixed_now),
+                    "剩餘 65%（重置：22:00）",
+                )
+
+            # 4) Fallback local daily usage counter (quota_cache.json) + optional daily limit
+            status_reporter.record_quota_usage(agent="CODEX", status="DONE", work_root=work_root, device_name="PC-01", now=fixed_now)
+            status_reporter.record_quota_usage(agent="ANTIGRAVITY", status="DONE", work_root=work_root, device_name="PC-01", now=fixed_now)
+            with patch.dict(
+                os.environ,
+                {
+                    "JARVIS_AGY_EXE": "",
+                    "ANTIGRAVITY_QUOTA_INFO": "",
+                    "ANTIGRAVITY_QUOTA_REMAINING_PCT": "",
+                    "ANTIGRAVITY_QUOTA_FILE": "",
+                    "ANTIGRAVITY_DAILY_QUOTA_LIMIT": "",
+                },
+            ):
+                q_plain = status_reporter.get_antigravity_quota(
+                    work_root=work_root, quota_file=Path(tmp) / "none.json", now=fixed_now
+                )
+                self.assertEqual(q_plain, "今日已派發 2 次｜狀態正常")
+
+            with patch.dict(
+                os.environ,
+                {
+                    "JARVIS_AGY_EXE": "",
+                    "ANTIGRAVITY_QUOTA_INFO": "",
+                    "ANTIGRAVITY_QUOTA_REMAINING_PCT": "",
+                    "ANTIGRAVITY_QUOTA_FILE": "",
+                    "ANTIGRAVITY_DAILY_QUOTA_LIMIT": "20",
+                },
+            ):
+                q_lim = status_reporter.get_antigravity_quota(
+                    work_root=work_root, quota_file=Path(tmp) / "none.json", now=fixed_now
+                )
+                self.assertEqual(q_lim, "剩餘 90%（今日 2/20 次｜狀態正常）")
+
+    def test_heartbeat_writes_quota_info_and_telegram_status_and_done_card_display_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp) / "WORKSPACE"
+            work_root.mkdir(parents=True, exist_ok=True)
+            svc = FakeGoogleTasksService(["JARVIS_STATUS"])
+            t1 = dt.datetime(2026, 12, 11, 16, 25)
+
+            hb1 = status_reporter.send_heartbeat(
+                svc,
+                device_name="PC-01",
+                list_name="JARVIS_STATUS",
+                now=t1,
+                quota_info="剩餘 82%（重置：18:00）",
+            )
+            hb2 = status_reporter.send_heartbeat(
+                svc,
+                device_name="PC-02",
+                list_name="JARVIS_STATUS",
+                now=t1,
+                quota_info="今日已派發 5 次｜狀態正常",
+            )
+            self.assertIn("quota_info: 剩餘 82%（重置：18:00）", hb1["notes"])
+            self.assertIn("quota_info: 今日已派發 5 次｜狀態正常", hb2["notes"])
+
+            # Heartbeat must not fail even if get_antigravity_quota raises
+            with patch.object(status_reporter, "get_antigravity_quota", side_effect=RuntimeError("boom")):
+                hb_safe = status_reporter.send_heartbeat(
+                    svc, device_name="PC-01", list_name="JARVIS_STATUS", now=t1, notes="保留備註"
+                )
+            self.assertIn("[HB | PC-01]", hb_safe["title"])
+            # Restore PC-01 quota_info for status card check
+            status_reporter.send_heartbeat(
+                svc, device_name="PC-01", list_name="JARVIS_STATUS", now=t1, quota_info="剩餘 82%（重置：18:00）"
+            )
+
+            # /status card must display 📊 Antigravity 流量 for BOTH PC-01 and PC-02
+            bot = FakeTelegramClient()
+            hub = telegram_hub.TelegramCommandHub(
+                client=bot,
+                allowed_chat_id=ALLOWED_CHAT,
+                allowed_user_id=ALLOWED_USER,
+                device_name="PC-01",
+                status_provider_fn=lambda: telegram_hub.default_collect_status_snapshot(
+                    svc=svc, work_root=work_root
+                ),
+            )
+            hub.handle_update(_make_msg_update(90, "/status"))
+            card = bot.sent_messages[-1]["text"]
+            self.assertIn("📊 Antigravity 流量：剩餘 82%（重置：18:00）", card)
+            self.assertIn("📊 Antigravity 流量：今日已派發 5 次｜狀態正常", card)
+
+            # DONE notification must include 📊 Antigravity 流量 footer at bottom
+            telegram_hub.notify_task_status(
+                device_name="PC-01",
+                agent="Antigravity",
+                task_name="BIPV 支架圖面檢核",
+                status="DONE",
+                pct=100,
+                notes="圖面檢核完成",
+                client=bot,
+                quota_info="剩餘 80%（重置：18:00）",
+            )
+            done_text = bot.sent_messages[-1]["text"]
+            self.assertIn("✅ TY-JARVIS 任務完成", done_text)
+            self.assertTrue(done_text.endswith("📊 Antigravity 流量：剩餘 80%（重置：18:00）"))
+
 
 if __name__ == "__main__":
     unittest.main()
