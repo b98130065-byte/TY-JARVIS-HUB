@@ -484,6 +484,78 @@ class TestTelegramNotificationsAndWorkerIntegration(unittest.TestCase):
         self.assertIn("[REDACTED]", captured["body"]["text"])
         self.assertIn("inline_keyboard", captured["body"]["reply_markup"])
 
+    def test_pc02_telegram_notes_not_blocked_by_denied_and_task_input_reasons(self):
+        # [PC-02 | Codex] task with Telegram enqueue notes mentioning PC-02 must pass task_input()
+        svc = FakeGoogleTasksService(["JARVIS_INBOX"])
+        dec = telegram_hub.route_message("[PC-02 | Codex] 請檢查模組架構")
+        created = telegram_hub.default_enqueue_to_google_tasks(dec, "[PC-02 | Codex] 請檢查模組架構", svc=svc)
+        self.assertIn("PC-02", created["notes"])
+
+        own = remote_worker.resolve_task_ownership(created, device_name="PC-02")
+        self.assertTrue(own["owned"])
+        stripped = {"title": own["prompt_title"], "notes": created["notes"]}
+        raw = remote_worker.task_input(stripped)
+        self.assertIn("CODEX: 請檢查模組架構", raw)
+        self.assertIn("分流目標：PC-02 | Codex", raw)
+
+        # Verify split explicit error reasons in task_input()
+        with self.assertRaisesRegex(remote_worker.Review, "empty input"):
+            remote_worker.task_input({"title": "   ", "notes": ""})
+        with self.assertRaisesRegex(remote_worker.Review, "oversized input"):
+            remote_worker.task_input({"title": "A" * 3501, "notes": ""})
+        with self.assertRaisesRegex(remote_worker.Review, "matched denied keyword"):
+            remote_worker.task_input({"title": "讀取 EMS 資料", "notes": ""})
+        with self.assertRaisesRegex(remote_worker.Review, "secret pattern detected"):
+            remote_worker.task_input({"title": "key=sk-abcdefghijklmnop", "notes": ""})
+
+    def test_local_reply_empty_prompt_and_unverified_isolation_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "WORKSPACE"
+            job_p = remote_worker.job_dir("e" * 64, root=root)
+
+            # Empty prompt rejected immediately with explicit Review message
+            with patch.dict(os.environ, {"JARVIS_ISOLATION_VERIFIED": "1"}):
+                with self.assertRaisesRegex(remote_worker.Review, "empty backend prompt"):
+                    remote_worker.local_reply("CODEX", "   ", job_p)
+
+            # Unverified isolation raises Unavailable (not Review) so CODEX API fallback works
+            with patch.dict(os.environ, {"JARVIS_ISOLATION_VERIFIED": "0", "JARVIS_CODEX_API_FALLBACK": "1"}):
+                with self.assertRaises(remote_worker.Unavailable):
+                    remote_worker.local_reply("CODEX", "測試備援", job_p)
+                with patch.object(remote_worker, "api_answer", return_value="API 草稿回應") as mock_api:
+                    engine, out = remote_worker.dispatch("CODEX", "測試備援", job_p)
+                self.assertEqual(engine, "OPENAI_API_DRAFT")
+                self.assertEqual(out, "API 草稿回應")
+                mock_api.assert_called_once()
+
+            # Non-zero CLI exit appends redacted stderr tail to Review error
+            fake_exe = Path(tmp) / "fake_codex.exe"
+            fake_exe.write_bytes(b"MZ")
+
+            class FailingPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.pid = 51515
+                    self.returncode = 1
+
+                def communicate(self, input=None, timeout=None):
+                    return ("", "info line\nERROR: invalid model token=sk-secretvalue1234567890\n")
+
+            with patch.dict(
+                os.environ,
+                {
+                    "JARVIS_ISOLATION_VERIFIED": "1",
+                    "JARVIS_EXEC_MODE": "workspace-write",
+                    "JARVIS_CODEX_EXE": str(fake_exe),
+                },
+            ), patch("subprocess.Popen", FailingPopen):
+                with self.assertRaises(remote_worker.Review) as ctx:
+                    remote_worker.local_reply("CODEX", "測試錯誤摘要", job_p)
+            err_msg = str(ctx.exception)
+            self.assertIn("return code 1", err_msg)
+            self.assertIn("ERROR: invalid model", err_msg)
+            self.assertNotIn("sk-secretvalue1234567890", err_msg)
+            self.assertIn("[REDACTED]", err_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

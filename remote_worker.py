@@ -38,7 +38,7 @@ ROUTES = {"ANTIGRAVITY", "CODEX", "GPT", "PIPELINE", "REVIEW"}
 HEADER = "# TY JARVIS 共用記憶\n\n> 本機記錄，禁止 Git 上傳。結果僅供審閱，不代表人工驗收。\n"
 WORKSPACE_MD_HEADER = "# TY JARVIS WORKSPACE 動態限制條件\n\n> 由雙向控制指令 `[CMD | ... | UPDATE]` 自動追加，僅供本機工作區參考。\n"
 SECRET = re.compile(r'(?i)(?:sk-[\w-]{12,}|AIza[\w-]{15,}|github_pat_[\w_]{12,}|gh[pousr]_[\w]{12,}|\b\d{6,15}:[A-Za-z0-9_-]{20,}\b|(?:authorization|api[_ -]?key|password|token)\s*[:=]\s*\S+)')
-DENIED = re.compile(r'(?i)(?:\b(?:EMS|SCADA|HONYEMS|SQL|PC-02)\b|生產設備|正式系統|憑證|密碼|credentials\.json|token\.json|\.env\b)')
+DENIED = re.compile(r'(?i)(?:\b(?:EMS|SCADA|HONYEMS|SQL)\b|生產設備|正式系統|憑證|密碼|credentials\.json|token\.json|\.env\b)')
 CLI_DENIAL = re.compile(r'(?i)authentication required|permission denied|approval required|not authenticated|please log in|access denied|sandbox.{0,20}(?:unavailable|disabled)')
 CMD_RE = re.compile(r"^\[\s*CMD\s*\|\s*([^|\]]+?)\s*\|\s*([^|\]]+?)(?:\s*\|\s*([^\]]+?))?\s*\](.*)$", re.IGNORECASE)
 CODEXHOST_PREFIX_RE = re.compile(r"^\[\s*(?:(?P<device>[^|\]]+?)\s*\|\s*)?CodexHost\s*\](?P<rest>.*)$", re.IGNORECASE)
@@ -87,8 +87,14 @@ def task_input(task):
     title = normalize(task.get("title", ""))
     notes = task.get("notes", "")
     raw = (title + "\n" + notes).strip()
-    if not raw or len(raw) > 3500 or DENIED.search(raw) or clean(raw) != raw:
-        raise Review("empty, oversized or restricted input")
+    if not raw:
+        raise Review("empty input")
+    if len(raw) > 3500:
+        raise Review("oversized input")
+    if DENIED.search(raw):
+        raise Review("restricted input: matched denied keyword")
+    if clean(raw) != raw:
+        raise Review("restricted input: secret pattern detected")
     return raw
 
 
@@ -381,9 +387,11 @@ def inject_workspace_constraints(intent, root=None):
 
 
 def local_reply(which, intent, p, mode=None, verifier=False, active_file=None, task_meta=None):
+    if not isinstance(intent, str) or not intent.strip():
+        raise Review("empty backend prompt")
     # User must first validate an isolated OS account/VM and a vetted CLI/MCP profile.
     if os.environ.get("JARVIS_ISOLATION_VERIFIED") != "1":
-        raise Review("local backend requires verified isolation")
+        raise Unavailable("local backend requires verified isolation")
     mode = mode or exec_mode()
     job_manifest(p)
     read_only = verifier or mode == "plan"
@@ -446,7 +454,10 @@ def local_reply(which, intent, p, mode=None, verifier=False, active_file=None, t
             finally:
                 unregister_active_task(proc.pid, path=reg_path)
             if proc.returncode != 0 or CLI_DENIAL.search(stderr or ""):
-                raise Review(f"{which} denied or failed; return code {proc.returncode}")
+                err_lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+                tail = clean(err_lines[-1])[:160] if err_lines else ""
+                suffix = f": {tail}" if tail else ""
+                raise Review(f"{which} denied or failed; return code {proc.returncode}{suffix}")
             job_manifest(p)
             if which == "ANTIGRAVITY":
                 o = json.loads(stdout)
