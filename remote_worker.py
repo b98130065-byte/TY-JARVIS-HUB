@@ -1510,14 +1510,14 @@ def acknowledge(
         )
 
 
-def reconcile(db, api, list_id, publish=thread_safe_log, executor=None):
+def reconcile(db, api, list_id, publish=thread_safe_log, executor=None, root=None):
     for token, task_id, rev, engine, result in db.execute(
         "SELECT token, task_id, rev, engine, result FROM jobs "
         "WHERE state='READY_ACK' AND list_id=? AND task_id IS NOT NULL", (list_id,)
     ).fetchall():
         if executor is not None and executor.is_in_flight(token):
             continue
-        acknowledge(db, api, list_id, task_id, token, ("READY_ACK", rev, engine, result), publish)
+        acknowledge(db, api, list_id, task_id, token, ("READY_ACK", rev, engine, result), publish, root=root)
 
 
 def schema(db):
@@ -1645,7 +1645,7 @@ def self_test():
             raise AssertionError("expected interrupted acknowledgement")
         except TimeoutError:
             pass
-        reconcile(db, api3, "list", published)
+        reconcile(db, api3, "list", published, root=root)
         assert api3.patches == 1 and len(executed) == 3
         assert db.execute("SELECT count(*) FROM jobs WHERE state='DONE'").fetchone()[0] == 2
 

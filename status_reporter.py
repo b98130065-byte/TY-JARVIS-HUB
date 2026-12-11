@@ -440,11 +440,12 @@ def _count_sqlite_today_jobs(work_root, today_str):
     db_path = (WORK if work_root is None else Path(work_root)) / "worker.sqlite3"
     if not db_path.is_file():
         return 0, 0, 0
+    conn = None
     try:
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2) as conn:
-            rows = conn.execute(
-                "SELECT state, failure FROM jobs WHERE stamp LIKE ?", (f"{today_str}%",)
-            ).fetchall()
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)
+        rows = conn.execute(
+            "SELECT state, failure FROM jobs WHERE stamp LIKE ?", (f"{today_str}%",)
+        ).fetchall()
         total = len(rows)
         errors = sum(1 for st, _ in rows if st == "REVIEW")
         rate_limits = sum(
@@ -453,6 +454,9 @@ def _count_sqlite_today_jobs(work_root, today_str):
         return total, errors, rate_limits
     except Exception:
         return 0, 0, 0
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def get_antigravity_quota(

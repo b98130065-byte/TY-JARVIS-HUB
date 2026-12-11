@@ -826,6 +826,7 @@ class TestTelegramNotificationsAndWorkerIntegration(unittest.TestCase):
                 task_title=t_done["title"],
                 device_name="PC-02",
                 telegram_notifier=notify_via_bot,
+                root=root,
             )
             self.assertEqual(len(bot.sent_messages), 1)
 
