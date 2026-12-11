@@ -1,6 +1,7 @@
 credentials.json
 token.json
 .env
+active_tasks.json
 __pycache__/
 WORKSPACE/*
 !WORKSPACE/.gitkeep
