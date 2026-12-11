@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -323,8 +324,8 @@ def accept_unassigned_tasks():
 
 
 def fast_explicit_prefix_enabled():
-    raw = os.environ.get("FAST_EXPLICIT_PREFIX", "0").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    raw = os.environ.get("FAST_EXPLICIT_PREFIX", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off", "disabled"}
 
 
 def max_worker_threads():
@@ -333,6 +334,116 @@ def max_worker_threads():
         return max(1, min(8, int(raw)))
     except ValueError:
         return 2
+
+
+def auto_git_sync_enabled():
+    raw = os.environ.get("ENABLE_AUTO_GIT_SYNC", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off", "disabled"}
+
+
+def auto_git_sync_interval():
+    raw = os.environ.get("AUTO_GIT_SYNC_INTERVAL_SEC", "120").strip()
+    try:
+        return max(15, int(raw))
+    except ValueError:
+        return 120
+
+
+def _run_git_cmd(args, cwd, runner=None, timeout=20):
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    kwargs = {
+        "cwd": str(cwd),
+        "env": env,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "check": False,
+    }
+    if os.name == "nt" and runner is None:
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    run_fn = runner or subprocess.run
+    return run_fn(["git", *args], **kwargs)
+
+
+def maybe_auto_git_sync(
+    last_sync_ts,
+    interval_sec=None,
+    repo_root=None,
+    active_task_count=0,
+    now_ts=None,
+    runner=None,
+    branch="main",
+    remote="origin",
+):
+    current = time.monotonic() if now_ts is None else now_ts
+    sec = auto_git_sync_interval() if interval_sec is None else max(1, int(interval_sec))
+    if not auto_git_sync_enabled():
+        return last_sync_ts, {"updated": False, "reason": "disabled", "old_rev": "", "new_rev": ""}
+    if last_sync_ts is not None and (current - last_sync_ts) < sec:
+        return last_sync_ts, {"updated": False, "reason": "interval", "old_rev": "", "new_rev": ""}
+    if int(active_task_count or 0) > 0:
+        return last_sync_ts, {"updated": False, "reason": "tasks_in_flight", "old_rev": "", "new_rev": ""}
+
+    base = ROOT if repo_root is None else Path(repo_root)
+    if not (base / ".git").exists():
+        return current, {"updated": False, "reason": "not_a_git_repo", "old_rev": "", "new_rev": ""}
+
+    try:
+        cur_branch = _run_git_cmd(["rev-parse", "--abbrev-ref", "HEAD"], base, runner=runner, timeout=10)
+        if cur_branch.returncode != 0 or (cur_branch.stdout or "").strip() != branch:
+            return current, {"updated": False, "reason": "not_on_main", "old_rev": "", "new_rev": ""}
+
+        dirty = _run_git_cmd(["status", "--porcelain", "--untracked-files=no"], base, runner=runner, timeout=10)
+        if dirty.returncode != 0 or (dirty.stdout or "").strip():
+            return current, {"updated": False, "reason": "dirty_worktree", "old_rev": "", "new_rev": ""}
+
+        fetched = _run_git_cmd(["fetch", remote, branch], base, runner=runner, timeout=20)
+        if fetched.returncode != 0:
+            return current, {"updated": False, "reason": "fetch_failed", "old_rev": "", "new_rev": ""}
+
+        head_res = _run_git_cmd(["rev-parse", "HEAD"], base, runner=runner, timeout=10)
+        rem_res = _run_git_cmd(["rev-parse", f"{remote}/{branch}"], base, runner=runner, timeout=10)
+        old_rev = (head_res.stdout or "").strip()
+        rem_rev = (rem_res.stdout or "").strip()
+        if head_res.returncode != 0 or rem_res.returncode != 0 or not old_rev or not rem_rev:
+            return current, {"updated": False, "reason": "rev_parse_failed", "old_rev": old_rev[:7], "new_rev": ""}
+        if old_rev == rem_rev:
+            return current, {"updated": False, "reason": "up_to_date", "old_rev": old_rev[:7], "new_rev": old_rev[:7]}
+
+        anc = _run_git_cmd(["merge-base", "--is-ancestor", "HEAD", f"{remote}/{branch}"], base, runner=runner, timeout=10)
+        if anc.returncode != 0:
+            return current, {"updated": False, "reason": "diverged", "old_rev": old_rev[:7], "new_rev": rem_rev[:7]}
+
+        pulled = _run_git_cmd(["pull", "--ff-only", remote, branch], base, runner=runner, timeout=20)
+        if pulled.returncode != 0:
+            return current, {"updated": False, "reason": "pull_failed", "old_rev": old_rev[:7], "new_rev": rem_rev[:7]}
+
+        new_res = _run_git_cmd(["rev-parse", "HEAD"], base, runner=runner, timeout=10)
+        new_rev = (new_res.stdout or "").strip() or rem_rev
+        return current, {
+            "updated": new_rev != old_rev,
+            "reason": "updated" if new_rev != old_rev else "up_to_date",
+            "old_rev": old_rev[:7],
+            "new_rev": new_rev[:7],
+        }
+    except Exception as exc:
+        print(f"auto git sync skipped ({type(exc).__name__})", flush=True)
+        return current, {"updated": False, "reason": f"error:{type(exc).__name__}", "old_rev": "", "new_rev": ""}
+
+
+def _spawn_restarted_worker():
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--live"]
+    kwargs = {"cwd": str(ROOT), "close_fds": True}
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    subprocess.Popen(cmd, **kwargs)
 
 
 def try_fast_explicit_route(raw):
@@ -1215,7 +1326,11 @@ def process(
             if not result:
                 raise Review("empty backend result")
         except Exception as exc:
-            failure_text = clean(str(exc))[:300] if isinstance(exc, (Review, Unavailable)) else type(exc).__name__
+            if isinstance(exc, (Review, Unavailable)):
+                failure_text = clean(str(exc))[:300]
+            else:
+                detail = clean(str(exc)).strip().replace("\r", " ").replace("\n", " ")
+                failure_text = f"{type(exc).__name__}: {detail}"[:300] if detail else type(exc).__name__
             db.execute("UPDATE jobs SET state='REVIEW', failure=? WHERE token=?", (failure_text, token))
             db.commit()
             print(f"REVIEW {token[:12]}: {type(exc).__name__}", flush=True)
@@ -1494,6 +1609,7 @@ def main():
         return
     import msvcrt
     db_path = WORK / "worker.sqlite3"
+    should_restart = False
     with (WORK / ".worker.lock").open("a+b") as lock, _open_worker_db(db_path) as db:
         lock.seek(0)
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
@@ -1508,8 +1624,10 @@ def main():
         device_name = status_reporter.get_device_name()
         status_list_name = status_reporter.get_status_list_name()
         hb_interval = status_reporter.get_heartbeat_interval()
+        git_sync_interval = auto_git_sync_interval()
         status_list_id = None
         last_heartbeat_ts = None
+        last_git_sync_ts = time.monotonic()
         delay = POLL
         bg = BackgroundTaskManager()
         tg_hub = None
@@ -1548,6 +1666,30 @@ def main():
                         executor=bg,
                         worker_runner=lambda t: _run_task_in_background(db_path, list_id, t, device_name),
                     )
+                    if not a.once:
+                        last_git_sync_ts, sync_res = maybe_auto_git_sync(
+                            last_git_sync_ts,
+                            interval_sec=git_sync_interval,
+                            repo_root=ROOT,
+                            active_task_count=bg.active_count(),
+                        )
+                        if sync_res.get("updated"):
+                            old_r = sync_res.get("old_rev", "")
+                            new_r = sync_res.get("new_rev", "")
+                            print(
+                                f"AUTO GIT SYNC OK ({device_name}): {old_r} -> {new_r}; reloading worker",
+                                flush=True,
+                            )
+                            _notify_telegram_task_event(
+                                status="DONE",
+                                agent="GIT_SYNC",
+                                task_name=f"自動同步 main ({old_r}→{new_r})",
+                                pct=100,
+                                notes="已自動拉取 GitHub 最新版本並重新載入背景服務",
+                                device_name=device_name,
+                            )
+                            should_restart = True
+                            break
                     delay = POLL
                 except Exception as exc:
                     if a.once:
@@ -1564,7 +1706,9 @@ def main():
         finally:
             if tg_hub is not None:
                 tg_hub.stop()
-            bg.shutdown(wait=a.once)
+            bg.shutdown(wait=a.once or should_restart)
+    if should_restart:
+        _spawn_restarted_worker()
 
 
 if __name__ == "__main__":

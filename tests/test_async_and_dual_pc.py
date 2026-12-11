@@ -238,6 +238,100 @@ class TestAsyncWorkerAndDualPcOptimizations(unittest.TestCase):
             self.assertIn("CodexHost互動回覆=OK", res["summary"])
             self.assertTrue(remote_worker.has_approval("thr-42", root=root))
 
+    def test_auto_git_sync_safety_guards_and_fast_forward(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / ".git").mkdir(parents=True)
+
+            def _cp(stdout="", returncode=0):
+                return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr="")
+
+            # 1) Disabled flag skips immediately
+            with patch.dict(os.environ, {"ENABLE_AUTO_GIT_SYNC": "false"}):
+                ts, res = remote_worker.maybe_auto_git_sync(0.0, 60, repo_root=repo, now_ts=100.0)
+            self.assertFalse(res["updated"])
+            self.assertEqual(res["reason"], "disabled")
+            self.assertEqual(ts, 0.0)
+
+            with patch.dict(os.environ, {"ENABLE_AUTO_GIT_SYNC": "true"}):
+                # 2) Interval gating
+                ts, res = remote_worker.maybe_auto_git_sync(100.0, 120, repo_root=repo, now_ts=150.0)
+                self.assertEqual(res["reason"], "interval")
+                self.assertEqual(ts, 100.0)
+
+                # 3) Defers while background tasks are in flight (preserves last_sync_ts)
+                ts, res = remote_worker.maybe_auto_git_sync(
+                    100.0, 120, repo_root=repo, active_task_count=1, now_ts=250.0
+                )
+                self.assertEqual(res["reason"], "tasks_in_flight")
+                self.assertEqual(ts, 100.0)
+
+                # 4) Skips when dirty tracked files exist
+                def dirty_runner(cmd, **kw):
+                    if cmd[1:3] == ["rev-parse", "--abbrev-ref"]:
+                        return _cp("main\n")
+                    if cmd[1] == "status":
+                        return _cp(" M remote_worker.py\n")
+                    raise AssertionError(f"should not run {cmd}")
+
+                ts, res = remote_worker.maybe_auto_git_sync(
+                    100.0, 120, repo_root=repo, now_ts=250.0, runner=dirty_runner
+                )
+                self.assertFalse(res["updated"])
+                self.assertEqual(res["reason"], "dirty_worktree")
+
+                # 5) Skips when diverged (not ancestor)
+                def diverged_runner(cmd, **kw):
+                    if cmd[1:3] == ["rev-parse", "--abbrev-ref"]:
+                        return _cp("main\n")
+                    if cmd[1] == "status":
+                        return _cp("")
+                    if cmd[1] == "fetch":
+                        return _cp("")
+                    if cmd[1:3] == ["rev-parse", "HEAD"]:
+                        return _cp("1111111aaaaaaa\n")
+                    if cmd[1:3] == ["rev-parse", "origin/main"]:
+                        return _cp("2222222bbbbbbb\n")
+                    if cmd[1] == "merge-base":
+                        return _cp("", returncode=1)
+                    raise AssertionError(f"should not pull diverged: {cmd}")
+
+                ts, res = remote_worker.maybe_auto_git_sync(
+                    100.0, 120, repo_root=repo, now_ts=250.0, runner=diverged_runner
+                )
+                self.assertFalse(res["updated"])
+                self.assertEqual(res["reason"], "diverged")
+
+                # 6) Fast-forward pull succeeds cleanly and reports updated=True
+                state = {"head": "aaaaaaa1111111"}
+
+                def ff_runner(cmd, **kw):
+                    if cmd[1:3] == ["rev-parse", "--abbrev-ref"]:
+                        return _cp("main\n")
+                    if cmd[1] == "status":
+                        return _cp("")
+                    if cmd[1] == "fetch":
+                        return _cp("")
+                    if cmd[1:3] == ["rev-parse", "HEAD"]:
+                        return _cp(state["head"] + "\n")
+                    if cmd[1:3] == ["rev-parse", "origin/main"]:
+                        return _cp("bbbbbbb2222222\n")
+                    if cmd[1] == "merge-base":
+                        return _cp("", returncode=0)
+                    if cmd[1] == "pull":
+                        state["head"] = "bbbbbbb2222222"
+                        return _cp("Fast-forward\n")
+                    raise AssertionError(f"unexpected {cmd}")
+
+                ts, res = remote_worker.maybe_auto_git_sync(
+                    100.0, 120, repo_root=repo, now_ts=250.0, runner=ff_runner
+                )
+                self.assertTrue(res["updated"])
+                self.assertEqual(res["reason"], "updated")
+                self.assertEqual(res["old_rev"], "aaaaaaa")
+                self.assertEqual(res["new_rev"], "bbbbbbb")
+                self.assertEqual(ts, 250.0)
+
 
 if __name__ == "__main__":
     unittest.main()

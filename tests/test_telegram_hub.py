@@ -710,6 +710,76 @@ class TestTelegramNotificationsAndWorkerIntegration(unittest.TestCase):
             self.assertEqual(out, "EMS 腳本檢查完成")
             self.assertEqual(seen_cwds, [ems_dir.resolve()])
 
+    def test_fast_explicit_prefix_defaults_on_and_api_client_error_retains_sanitized_detail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "WORKSPACE"
+            svc = FakeGoogleTasksService(["JARVIS_INBOX"])
+            inbox_id = svc.store["lists"][0]["id"]
+            t_explicit = svc.tasks().insert(
+                inbox_id, {"title": "[PC-01 | Antigravity] 檢查 BIPV 圖面", "notes": ""}
+            ).execute()
+            t_plain = svc.tasks().insert(
+                inbox_id, {"title": "無前綴任務觸發 API 例外", "notes": ""}
+            ).execute()
+
+            db = sqlite3.connect(":memory:")
+            self.addCleanup(db.close)
+            remote_worker.schema(db)
+
+            class FakeClientError(Exception):
+                pass
+
+            def fake_route_fail(_raw):
+                raise FakeClientError("404 NOT_FOUND model deprecated key=sk-secretvalue1234567890")
+
+            notifications = []
+            executed = []
+            env_without_fast = {k: v for k, v in os.environ.items() if k != "FAST_EXPLICIT_PREFIX"}
+            with patch.dict(os.environ, env_without_fast, clear=True):
+                self.assertTrue(remote_worker.fast_explicit_prefix_enabled())
+                with patch.object(remote_worker, "route", side_effect=fake_route_fail):
+                    # 1) Explicit Telegram task bypasses Gemini route() by default
+                    remote_worker.process(
+                        db,
+                        svc.tasks(),
+                        inbox_id,
+                        t_explicit,
+                        classify=remote_worker.route,
+                        execute=lambda w, i, p: (executed.append((w, i)) or w, "完成"),
+                        publish=lambda _db: None,
+                        root=root,
+                        device_name="PC-01",
+                        telegram_notifier=lambda **kw: notifications.append(kw),
+                    )
+                    # 2) Unprefixed task hitting ClientError logs sanitized details (not bare class name)
+                    remote_worker.process(
+                        db,
+                        svc.tasks(),
+                        inbox_id,
+                        t_plain,
+                        classify=remote_worker.route,
+                        execute=lambda w, i, p: (w, "unreachable"),
+                        publish=lambda _db: None,
+                        root=root,
+                        device_name="PC-01",
+                        telegram_notifier=lambda **kw: notifications.append(kw),
+                    )
+
+            self.assertEqual(len(executed), 1)
+            self.assertEqual(executed[0][0], "ANTIGRAVITY")
+            err_rows = db.execute("SELECT failure FROM jobs WHERE state='REVIEW'").fetchall()
+            self.assertEqual(len(err_rows), 1)
+            self.assertIn("FakeClientError: 404 NOT_FOUND", err_rows[0][0])
+            self.assertNotIn("sk-secretvalue1234567890", err_rows[0][0])
+            self.assertIn("[REDACTED]", err_rows[0][0])
+            err_notes = [n["notes"] for n in notifications if n["status"] == "ERROR"]
+            self.assertEqual(len(err_notes), 1)
+            self.assertIn("404 NOT_FOUND", err_notes[0])
+
+            # Explicit opt-out still works
+            with patch.dict(os.environ, {"FAST_EXPLICIT_PREFIX": "0"}):
+                self.assertFalse(remote_worker.fast_explicit_prefix_enabled())
+
 
 if __name__ == "__main__":
     unittest.main()
