@@ -14,6 +14,7 @@ import tempfile
 import time
 import unicodedata
 
+import codexhost_bridge
 import status_reporter
 
 
@@ -36,6 +37,7 @@ SECRET = re.compile(r'(?i)(?:sk-[\w-]{12,}|AIza[\w-]{15,}|github_pat_[\w_]{12,}|
 DENIED = re.compile(r'(?i)(?:\b(?:EMS|SCADA|HONYEMS|SQL|PC-02)\b|生產設備|正式系統|憑證|密碼|credentials\.json|token\.json|\.env\b)')
 CLI_DENIAL = re.compile(r'(?i)authentication required|permission denied|approval required|not authenticated|please log in|access denied|sandbox.{0,20}(?:unavailable|disabled)')
 CMD_RE = re.compile(r"^\[\s*CMD\s*\|\s*([^|\]]+?)\s*\|\s*([^|\]]+?)(?:\s*\|\s*([^\]]+?))?\s*\](.*)$", re.IGNORECASE)
+CODEXHOST_PREFIX_RE = re.compile(r"^\[\s*(?:(?P<device>[^|\]]+?)\s*\|\s*)?CodexHost\s*\](?P<rest>.*)$", re.IGNORECASE)
 _CURRENT_TASK_META = contextvars.ContextVar("_CURRENT_TASK_META", default=None)
 
 
@@ -398,7 +400,45 @@ def pipeline(intent, p, run=local_reply):
     raise Review("PIPELINE failed after two repair attempts")
 
 
+def parse_codexhost_task(task):
+    if not isinstance(task, dict):
+        return None
+    title = unicodedata.normalize("NFKC", task.get("title", "")).strip()
+    m = CODEXHOST_PREFIX_RE.match(title)
+    if not m:
+        return None
+    device = (m.group("device") or "").strip().upper() or None
+    rest = (m.group("rest") or "").strip()
+    return {"device": device, "prompt_title": rest}
+
+
+def codexhost_matches_device(ch_info, device_name=None):
+    target = ch_info.get("device")
+    if not target or target == "ALL":
+        return True
+    return target == status_reporter.get_device_name(device_name).upper()
+
+
+def dispatch_codexhost_fallback(intent, p):
+    try:
+        return "CODEX (CodexHost Fallback)", local_reply("CODEX", intent, p)
+    except Unavailable:
+        pass
+    try:
+        return "ANTIGRAVITY (CodexHost Fallback)", local_reply("ANTIGRAVITY", intent, p)
+    except Unavailable:
+        if os.environ.get("JARVIS_CODEX_API_FALLBACK") == "1":
+            return "OPENAI_API_DRAFT (CodexHost Fallback)", api_answer(intent, codex_fallback=True)
+        raise
+
+
 def dispatch(which, intent, p):
+    if which == "CODEXHOST":
+        try:
+            return "CODEXHOST", codexhost_bridge.dispatch_to_codexhost(intent, p)
+        except codexhost_bridge.CodexHostUnavailable:
+            print("CodexHost unavailable; falling back to local Codex / Antigravity CLI", flush=True)
+            return dispatch_codexhost_fallback(intent, p)
     if which == "GPT":
         return "GPT", api_answer(intent)
     if which == "PIPELINE":
@@ -722,7 +762,17 @@ def poll_inbox(
             cmd_results.append(res)
 
     for task in normal_tasks:
-        process(db, api, list_id, task, classify=classify, execute=execute, publish=publish, root=root)
+        process(
+            db,
+            api,
+            list_id,
+            task,
+            classify=classify,
+            execute=execute,
+            publish=publish,
+            root=root,
+            device_name=device_name,
+        )
     return cmd_results
 
 
@@ -746,10 +796,13 @@ def maybe_send_heartbeat(
     return list_id, current, True
 
 
-def process(db, api, list_id, task, classify=route, execute=dispatch, publish=thread_safe_log, root=None):
+def process(db, api, list_id, task, classify=route, execute=dispatch, publish=thread_safe_log, root=None, device_name=None):
     if task.get("status") != "needsAction" or not task.get("id"):
         return
     if parse_cmd_task(task) is not None:
+        return
+    ch_info = parse_codexhost_task(task)
+    if ch_info is not None and not codexhost_matches_device(ch_info, device_name):
         return
     token = hashlib.sha256(f"{list_id}:{task['id']}".encode()).hexdigest()
     row = db.execute("SELECT state, rev, engine, result FROM jobs WHERE token=?", (token,)).fetchone()
@@ -765,7 +818,14 @@ def process(db, api, list_id, task, classify=route, execute=dispatch, publish=th
             "title": task.get("title", ""),
         })
         try:
-            which, intent = classify(task_input(task))
+            if ch_info is not None:
+                stripped_task = {
+                    "title": ch_info["prompt_title"],
+                    "notes": task.get("notes", ""),
+                }
+                which, intent = "CODEXHOST", task_input(stripped_task)
+            else:
+                which, intent = classify(task_input(task))
             notes_with_result(task.get("notes", ""), token, "ANTIGRAVITY -> CODEX", "")
             path = job_dir(token, root, fresh_rev)
             engine, result = execute(which, intent, path)

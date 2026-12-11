@@ -162,7 +162,7 @@ def clamp_pct(pct, status="RUNNING"):
 
 def format_status_title(device_name, agent, task_name, pct=None, status="RUNNING", icon=None):
     dev = get_device_name(device_name)
-    ag = (agent or "AGENT").strip().upper()
+    ag = (agent or "AGENT").strip() or "AGENT"
     tk = clean(task_name or "TASK").strip().replace("\r", " ").replace("\n", " ")
     ic = resolve_icon(status=status, icon=icon)
     p = clamp_pct(pct, status=status)
@@ -172,14 +172,14 @@ def format_status_title(device_name, agent, task_name, pct=None, status="RUNNING
 def _match_status_task(title, device_name, agent, task_name):
     if not title:
         return False
-    prefix = f"[{device_name} | {agent}]"
-    if not title.startswith(prefix):
+    m_head = re.match(r"^\[([^|\]]+?)\s*\|\s*([^\]]+?)\]\s+\S+\s+(.+?)\s+\(\d+%\)$", title.strip())
+    if not m_head:
         return False
-    rest = title[len(prefix):].strip()
-    m = re.match(r"^\S+\s+(.+?)\s+\(\d+%\)$", rest)
-    if not m:
-        return False
-    return m.group(1).strip() == task_name.strip()
+    return (
+        m_head.group(1).strip().casefold() == device_name.strip().casefold()
+        and m_head.group(2).strip().casefold() == agent.strip().casefold()
+        and m_head.group(3).strip() == task_name.strip()
+    )
 
 
 def send_heartbeat(svc, list_id=None, device_name=None, list_name=None, notes=None, now=None):
@@ -226,7 +226,7 @@ def report_status(
     status_task_id=None,
 ):
     dev = get_device_name(device_name)
-    ag = (agent or "AGENT").strip().upper()
+    ag = (agent or "AGENT").strip() or "AGENT"
     tk = clean(task_name or "TASK").strip().replace("\r", " ").replace("\n", " ")
     norm_status = (status or "RUNNING").strip().upper()
     is_done = norm_status in DONE_STATUSES
@@ -260,6 +260,37 @@ def report_status(
             tasklist=target_list_id, task=target_task_id, body=body
         ).execute(num_retries=0)
     return svc.tasks().insert(tasklist=target_list_id, body=body).execute(num_retries=0)
+
+
+def report_agent_status(
+    agent,
+    task=None,
+    pct=None,
+    status="RUNNING",
+    svc=None,
+    list_id=None,
+    device_name=None,
+    list_name=None,
+    icon=None,
+    notes=None,
+    status_task_id=None,
+    task_name=None,
+):
+    client = svc if svc is not None else connect()
+    resolved_task = task if task is not None else (task_name or "TASK")
+    return report_status(
+        client,
+        agent=agent,
+        task_name=resolved_task,
+        pct=pct,
+        status=status,
+        list_id=list_id,
+        device_name=device_name,
+        list_name=list_name,
+        icon=icon,
+        notes=notes,
+        status_task_id=status_task_id,
+    )
 
 
 def run_daemon(
