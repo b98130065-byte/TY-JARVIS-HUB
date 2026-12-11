@@ -17,9 +17,14 @@ import status_reporter
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_ROUTING_RULES_PATH = ROOT / "routing_rules.json"
+DEFAULT_NOTIFY_CACHE_PATH = ROOT / "WORKSPACE" / "telegram_notify_cache.json"
 DEFAULT_API_BASE = "https://api.telegram.org"
 DEFAULT_HUB_DEVICE = "PC-01"
 TELEGRAM_MSG_LIMIT = 4000
+NOTIFY_ID_TTL_SEC = 7 * 24 * 3600
+NOTIFY_TITLE_TTL_SEC = 300
+NOTIFY_CACHE_MAX_ENTRIES = 500
+_NOTIFY_DEDUP_LOCK = threading.Lock()
 BOT_TOKEN_RE = re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b")
 
 BRACKET_DEVICE_AGENT_RE = re.compile(
@@ -584,6 +589,76 @@ class TelegramBotClient:
         return self.api_call("answerCallbackQuery", payload=payload, timeout=timeout)
 
 
+def _canonical_notify_status(status):
+    norm = (status or "").strip().upper()
+    if norm in {"DONE", "COMPLETED", "PASS"}:
+        return "DONE"
+    if norm in {"WAIT", "WAITING", "APPROVAL", "NEEDS_APPROVAL"}:
+        return "WAIT"
+    if norm in {"ERROR", "FAIL", "FAILED"}:
+        return "ERROR"
+    return norm or "INFO"
+
+
+def _normalize_dedup_title(task_name):
+    text = unicodedata.normalize("NFKC", str(task_name or "")).strip()
+    text = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", text)
+    text = re.sub(r"^(?:ANTIGRAVITY|AGY|CODEXHOST|CODEX|GPT|PIPELINE)\s*[:：]\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip().casefold()
+    return text[:200]
+
+
+def _load_notify_dedup_store(client=None, dedup_store_path=None):
+    if client is not None and dedup_store_path is None:
+        store = getattr(client, "_jarvis_notify_dedup", None)
+        if not isinstance(store, dict):
+            store = {}
+            try:
+                setattr(client, "_jarvis_notify_dedup", store)
+            except Exception:
+                pass
+        return store, None
+    path = Path(dedup_store_path) if dedup_store_path is not None else DEFAULT_NOTIFY_CACHE_PATH
+    if not path.is_file():
+        return {}, path
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k): float(v) for k, v in raw.items() if isinstance(v, (int, float))}, path
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}, path
+
+
+def _save_notify_dedup_store(store, path):
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if len(store) > NOTIFY_CACHE_MAX_ENTRIES:
+            newest = sorted(store.items(), key=lambda kv: kv[1], reverse=True)[:NOTIFY_CACHE_MAX_ENTRIES]
+            store.clear()
+            store.update(newest)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _build_notify_dedup_keys(device_name, task_name, status, task_id=None):
+    dev = status_reporter.get_device_name(device_name).upper()
+    canon = _canonical_notify_status(status)
+    keys = []
+    tid = str(task_id or "").strip()
+    if tid:
+        keys.append((f"id|{dev}|{tid}|{canon}", NOTIFY_ID_TTL_SEC))
+    norm_title = _normalize_dedup_title(task_name)
+    if norm_title and canon == "DONE":
+        keys.append((f"title|{dev}|{norm_title}|{canon}", NOTIFY_TITLE_TTL_SEC))
+    return keys
+
+
 def notify_task_status(
     device_name,
     agent,
@@ -593,12 +668,31 @@ def notify_task_status(
     notes=None,
     client=None,
     timeout=6,
+    task_id=None,
+    dedup=True,
+    dedup_store_path=None,
 ):
+    injected_client = client
     if client is None:
         if not is_telegram_enabled():
             return None
         client = TelegramBotClient()
     norm = (status or "").strip().upper()
+    dedup_keys = _build_notify_dedup_keys(device_name, task_name, norm, task_id=task_id) if dedup else []
+    now_ts = time.time()
+
+    if dedup_keys:
+        with _NOTIFY_DEDUP_LOCK:
+            store, store_path = _load_notify_dedup_store(client=injected_client, dedup_store_path=dedup_store_path)
+            for key, ttl in dedup_keys:
+                prev_ts = store.get(key)
+                if prev_ts is not None and (now_ts - prev_ts) < ttl:
+                    return None
+            # Claim keys before sending to block concurrent duplicate sends
+            for key, _ in dedup_keys:
+                store[key] = now_ts
+            _save_notify_dedup_store(store, store_path)
+
     text = format_status_notification(
         device_name=device_name,
         agent=agent,
@@ -612,7 +706,17 @@ def notify_task_status(
         if norm in {"WAIT", "WAITING", "APPROVAL", "NEEDS_APPROVAL"}
         else None
     )
-    return client.send_message(text, reply_markup=reply_markup, timeout=timeout)
+    try:
+        return client.send_message(text, reply_markup=reply_markup, timeout=timeout)
+    except Exception:
+        if dedup_keys:
+            with _NOTIFY_DEDUP_LOCK:
+                store, store_path = _load_notify_dedup_store(client=injected_client, dedup_store_path=dedup_store_path)
+                for key, _ in dedup_keys:
+                    if store.get(key) == now_ts:
+                        store.pop(key, None)
+                _save_notify_dedup_store(store, store_path)
+        raise
 
 
 def send_ready_message(text="🚀 TY-JARVIS 指揮部已連線就緒", client=None):

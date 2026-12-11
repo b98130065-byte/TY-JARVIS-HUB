@@ -1,4 +1,5 @@
 import datetime as dt
+import hashlib
 import io
 import json
 import os
@@ -779,6 +780,92 @@ class TestTelegramNotificationsAndWorkerIntegration(unittest.TestCase):
             # Explicit opt-out still works
             with patch.dict(os.environ, {"FAST_EXPLICIT_PREFIX": "0"}):
                 self.assertFalse(remote_worker.fast_explicit_prefix_enabled())
+
+    def test_telegram_done_notification_idempotency_across_acknowledge_and_status_reporter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "WORKSPACE"
+            cache_file = root / "telegram_notify_cache.json"
+            svc = FakeGoogleTasksService(["JARVIS_INBOX", "JARVIS_STATUS"])
+            inbox_id = svc.store["lists"][0]["id"]
+            t_done = svc.tasks().insert(
+                inbox_id, {"title": "[PC-02 | Codex] 測試重複通知防護", "notes": ""}
+            ).execute()
+
+            db = sqlite3.connect(":memory:")
+            remote_worker.schema(db)
+            bot = FakeTelegramClient()
+
+            def notify_via_bot(**kw):
+                return telegram_hub.notify_task_status(client=bot, dedup_store_path=cache_file, **kw)
+
+            with patch.dict(os.environ, {"FAST_EXPLICIT_PREFIX": "1"}):
+                remote_worker.process(
+                    db,
+                    svc.tasks(),
+                    inbox_id,
+                    t_done,
+                    classify=remote_worker.route,
+                    execute=lambda w, i, p: ("CODEX", "雙機測試完成"),
+                    publish=lambda _db: None,
+                    root=root,
+                    device_name="PC-02",
+                    telegram_notifier=notify_via_bot,
+                )
+
+            # 1) Calling acknowledge() a second time for the same token MUST NOT send a second DONE notification
+            token = hashlib.sha256(f"{inbox_id}:{t_done['id']}".encode()).hexdigest()
+            row = db.execute("SELECT state, rev, engine, result FROM jobs WHERE token=?", (token,)).fetchone()
+            remote_worker.acknowledge(
+                db,
+                svc.tasks(),
+                inbox_id,
+                t_done["id"],
+                token,
+                row,
+                publish=lambda _db: None,
+                task_title=t_done["title"],
+                device_name="PC-02",
+                telegram_notifier=notify_via_bot,
+            )
+            self.assertEqual(len(bot.sent_messages), 1)
+
+            # 2) Calling status_reporter.report_status(..., status="DONE") for the same task MUST also be deduped
+            status_reporter.report_status(
+                svc,
+                agent="Codex",
+                task_name="測試重複通知防護",
+                pct=100,
+                status="DONE",
+                device_name="PC-02",
+                notes="重複回報",
+                telegram_notifier=notify_via_bot,
+            )
+            self.assertEqual(len(bot.sent_messages), 1)
+
+            # 3) A different task_id & title MUST still send normally
+            status_reporter.report_status(
+                svc,
+                agent="Codex",
+                task_name="另一個新任務",
+                pct=100,
+                status="DONE",
+                device_name="PC-02",
+                notes="完成",
+                telegram_notifier=notify_via_bot,
+            )
+            self.assertEqual(len(bot.sent_messages), 2)
+            # Duplicate call on that second status task MUST be suppressed by task_id cache
+            status_reporter.report_status(
+                svc,
+                agent="Codex",
+                task_name="另一個新任務",
+                pct=100,
+                status="DONE",
+                device_name="PC-02",
+                notes="再次完成",
+                telegram_notifier=notify_via_bot,
+            )
+            self.assertEqual(len(bot.sent_messages), 2)
 
 
 if __name__ == "__main__":

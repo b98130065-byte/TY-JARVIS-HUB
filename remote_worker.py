@@ -52,6 +52,7 @@ _CURRENT_TASK_META = contextvars.ContextVar("_CURRENT_TASK_META", default=None)
 _LOG_LOCK = threading.Lock()
 _ACTIVE_TASKS_LOCK = threading.Lock()
 _APPROVALS_LOCK = threading.Lock()
+_ACK_LOCK = threading.Lock()
 
 
 class Review(Exception):
@@ -1229,11 +1230,12 @@ def _notify_telegram_task_event(
     pct=None,
     notes=None,
     device_name=None,
+    task_id=None,
     telegram_notifier=None,
 ):
     try:
         if telegram_notifier is not None:
-            return telegram_notifier(
+            kwargs = dict(
                 device_name=status_reporter.get_device_name(device_name),
                 agent=agent,
                 task_name=task_name,
@@ -1241,6 +1243,13 @@ def _notify_telegram_task_event(
                 pct=pct,
                 notes=notes,
             )
+            try:
+                params = inspect.signature(telegram_notifier).parameters
+                if "task_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    kwargs["task_id"] = task_id
+            except (TypeError, ValueError):
+                pass
+            return telegram_notifier(**kwargs)
         if not telegram_hub.is_telegram_enabled():
             return None
         return telegram_hub.notify_task_status(
@@ -1250,6 +1259,7 @@ def _notify_telegram_task_event(
             status=status,
             pct=pct,
             notes=notes,
+            task_id=task_id,
         )
     except Exception as exc:
         print(f"TELEGRAM NOTIFY WARN ({type(exc).__name__})", flush=True)
@@ -1331,18 +1341,26 @@ def process(
             else:
                 detail = clean(str(exc)).strip().replace("\r", " ").replace("\n", " ")
                 failure_text = f"{type(exc).__name__}: {detail}"[:300] if detail else type(exc).__name__
-            db.execute("UPDATE jobs SET state='REVIEW', failure=? WHERE token=?", (failure_text, token))
+            cur = db.execute(
+                "UPDATE jobs SET state='REVIEW', failure=?, notified_status='ERROR' "
+                "WHERE token=? AND COALESCE(notified_status, '') != 'ERROR'",
+                (failure_text, token),
+            )
+            if cur.rowcount == 0:
+                db.execute("UPDATE jobs SET state='REVIEW', failure=? WHERE token=?", (failure_text, token))
             db.commit()
             print(f"REVIEW {token[:12]}: {type(exc).__name__}", flush=True)
-            _notify_telegram_task_event(
-                status="ERROR",
-                agent="WORKER",
-                task_name=task.get("title") or token[:8],
-                pct=0,
-                notes=failure_text,
-                device_name=device_name,
-                telegram_notifier=telegram_notifier,
-            )
+            if cur.rowcount > 0:
+                _notify_telegram_task_event(
+                    status="ERROR",
+                    agent="WORKER",
+                    task_name=task.get("title") or token[:8],
+                    pct=0,
+                    notes=failure_text,
+                    device_name=device_name,
+                    task_id=task.get("id") or token,
+                    telegram_notifier=telegram_notifier,
+                )
             return
         finally:
             _CURRENT_TASK_META.reset(ctx_token)
@@ -1392,35 +1410,50 @@ def acknowledge(
     telegram_notifier=None,
 ):
     _, rev, engine, result = row
-    publish(db)
+    should_notify = False
     resolved_title = task_title
-    try:
-        live = api.get(tasklist=list_id, task=task_id).execute(num_retries=0)
-        resolved_title = resolved_title or live.get("title", "")
-        marker = f"{RESULT_MARKER} [{token}]"
-        if live.get("deleted"):
+    with _ACK_LOCK:
+        existing = db.execute("SELECT state, notified_status FROM jobs WHERE token=?", (token,)).fetchone()
+        if existing and existing[0] == "DONE" and existing[1] == "DONE":
+            return
+        publish(db)
+        try:
+            live = api.get(tasklist=list_id, task=task_id).execute(num_retries=0)
+            resolved_title = resolved_title or live.get("title", "")
+            marker = f"{RESULT_MARKER} [{token}]"
+            if live.get("deleted"):
+                state = "STALE"
+            elif live.get("status") == "completed":
+                state = "DONE" if marker in (live.get("notes") or "") else "STALE"
+            elif hashlib.sha256(snapshot(live).encode()).hexdigest() != rev:
+                state = "STALE"
+            elif not live.get("etag"):
+                state = "REVIEW"
+            else:
+                notes = notes_with_result(live.get("notes", ""), token, engine, result)
+                req = api.patch(tasklist=list_id, task=task_id, body={"status": "completed", "notes": notes})
+                req.headers["If-Match"] = live["etag"]
+                patched = req.execute(num_retries=0)
+                if patched.get("status") != "completed" or patched.get("notes") != notes:
+                    raise Review("completion or note not confirmed")
+                state = "DONE"
+        except Exception as exc:
+            if getattr(getattr(exc, "resp", None), "status", None) not in (404, 410, 412):
+                raise
             state = "STALE"
-        elif live.get("status") == "completed":
-            state = "DONE" if marker in (live.get("notes") or "") else "STALE"
-        elif hashlib.sha256(snapshot(live).encode()).hexdigest() != rev:
-            state = "STALE"
-        elif not live.get("etag"):
-            state = "REVIEW"
+        if state == "DONE":
+            cur = db.execute(
+                "UPDATE jobs SET state='DONE', notified_status='DONE' "
+                "WHERE token=? AND COALESCE(notified_status, '') != 'DONE'",
+                (token,),
+            )
+            should_notify = cur.rowcount > 0
+            if not should_notify:
+                db.execute("UPDATE jobs SET state='DONE' WHERE token=?", (token,))
         else:
-            notes = notes_with_result(live.get("notes", ""), token, engine, result)
-            req = api.patch(tasklist=list_id, task=task_id, body={"status": "completed", "notes": notes})
-            req.headers["If-Match"] = live["etag"]
-            patched = req.execute(num_retries=0)
-            if patched.get("status") != "completed" or patched.get("notes") != notes:
-                raise Review("completion or note not confirmed")
-            state = "DONE"
-    except Exception as exc:
-        if getattr(getattr(exc, "resp", None), "status", None) not in (404, 410, 412):
-            raise
-        state = "STALE"
-    db.execute("UPDATE jobs SET state=? WHERE token=?", (state, token))
-    db.commit()
-    if state == "DONE":
+            db.execute("UPDATE jobs SET state=? WHERE token=?", (state, token))
+        db.commit()
+    if should_notify:
         _notify_telegram_task_event(
             status="DONE",
             agent=engine or "WORKER",
@@ -1428,15 +1461,18 @@ def acknowledge(
             pct=100,
             notes=result[:260],
             device_name=device_name,
+            task_id=task_id or token,
             telegram_notifier=telegram_notifier,
         )
 
 
-def reconcile(db, api, list_id, publish=thread_safe_log):
+def reconcile(db, api, list_id, publish=thread_safe_log, executor=None):
     for token, task_id, rev, engine, result in db.execute(
         "SELECT token, task_id, rev, engine, result FROM jobs "
         "WHERE state='READY_ACK' AND list_id=? AND task_id IS NOT NULL", (list_id,)
     ).fetchall():
+        if executor is not None and executor.is_in_flight(token):
+            continue
         acknowledge(db, api, list_id, task_id, token, ("READY_ACK", rev, engine, result), publish)
 
 
@@ -1444,7 +1480,7 @@ def schema(db):
     db.execute("CREATE TABLE IF NOT EXISTS jobs(token TEXT PRIMARY KEY, rev TEXT NOT NULL, "
                "state TEXT NOT NULL, stamp TEXT NOT NULL, engine TEXT, result TEXT)")
     cols = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
-    for name in ("list_id", "task_id", "failure"):
+    for name in ("list_id", "task_id", "failure", "notified_status"):
         if name not in cols:
             db.execute(f"ALTER TABLE jobs ADD COLUMN {name} TEXT")
     db.commit()
@@ -1654,7 +1690,7 @@ def main():
                         if hb_code in (401, 403):
                             raise
                         print(f"heartbeat skipped ({type(hb_exc).__name__})", flush=True)
-                    reconcile(db, svc.tasks(), list_id)
+                    reconcile(db, svc.tasks(), list_id, executor=bg)
                     pending = list(pages(svc.tasks().list, tasklist=list_id, showCompleted=False,
                                          showDeleted=False, showHidden=False, maxResults=100))
                     poll_inbox(

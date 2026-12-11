@@ -232,6 +232,7 @@ def _maybe_notify_telegram(
     status,
     pct=None,
     notes=None,
+    task_id=None,
     telegram_notifier=None,
 ):
     norm_status = (status or "").strip().upper()
@@ -239,7 +240,9 @@ def _maybe_notify_telegram(
         return None
     try:
         if telegram_notifier is not None:
-            return telegram_notifier(
+            import inspect
+
+            kwargs = dict(
                 device_name=device_name,
                 agent=agent,
                 task_name=task_name,
@@ -247,6 +250,13 @@ def _maybe_notify_telegram(
                 pct=pct,
                 notes=notes,
             )
+            try:
+                params = inspect.signature(telegram_notifier).parameters
+                if "task_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    kwargs["task_id"] = task_id
+            except (TypeError, ValueError):
+                pass
+            return telegram_notifier(**kwargs)
         import telegram_hub
 
         if not telegram_hub.is_telegram_enabled():
@@ -258,6 +268,7 @@ def _maybe_notify_telegram(
             status=norm_status,
             pct=pct,
             notes=notes,
+            task_id=task_id,
         )
     except Exception as exc:
         print(f"TELEGRAM NOTIFY WARN ({type(exc).__name__})", flush=True)
@@ -324,6 +335,7 @@ def report_status(
             status=norm_status,
             pct=clamp_pct(pct, status=norm_status),
             notes=safe_notes,
+            task_id=res.get("id") or target_task_id,
             telegram_notifier=telegram_notifier,
         )
     return res

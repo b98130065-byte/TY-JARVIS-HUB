@@ -434,6 +434,7 @@ def dispatch_to_codexhost(
                 status="DONE",
                 svc=svc,
                 notes=f"Thread: {thread_id}",
+                notify_telegram=False,
             )
         except Exception:
             pass
