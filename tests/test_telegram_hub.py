@@ -560,7 +560,7 @@ class TestTelegramNotificationsAndWorkerIntegration(unittest.TestCase):
         with self.assertRaisesRegex(remote_worker.Review, "oversized input"):
             remote_worker.task_input({"title": "A" * 3501, "notes": ""})
         with self.assertRaisesRegex(remote_worker.Review, "matched denied keyword"):
-            remote_worker.task_input({"title": "讀取 EMS 資料", "notes": ""})
+            remote_worker.task_input({"title": "讀取 SCADA 資料", "notes": ""})
         with self.assertRaisesRegex(remote_worker.Review, "secret pattern detected"):
             remote_worker.task_input({"title": "key=sk-abcdefghijklmnop", "notes": ""})
 
@@ -659,6 +659,56 @@ class TestTelegramNotificationsAndWorkerIntegration(unittest.TestCase):
                 remote_worker.local_reply("ANTIGRAVITY", "檢查玻璃壁磚尺寸", job_p)
 
             self.assertEqual(seen_cwds, [job_p.resolve()])
+
+    def test_ems_keyword_passes_task_input_and_codex_fallback_uses_default_project_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "WORKSPACE"
+            ems_dir = Path(tmp) / "GEMINIEMS_System_Project"
+            ems_dir.mkdir()
+            job_p = remote_worker.job_dir("1" * 64, root=root)
+            fake_codex = Path(tmp) / "codex.exe"
+            fake_codex.write_bytes(b"MZ")
+            seen_cwds = []
+
+            # 1) EMS keyword routed from Telegram to PC-02 passes task_input()
+            svc = FakeGoogleTasksService(["JARVIS_INBOX"])
+            dec = telegram_hub.route_message("檢查 EMS 電表數據收集腳本")
+            self.assertEqual(dec["device"], "PC-02")
+            self.assertEqual(dec["agent"], "Antigravity")
+            created = telegram_hub.default_enqueue_to_google_tasks(dec, "檢查 EMS 電表數據收集腳本", svc=svc)
+            own = remote_worker.resolve_task_ownership(created, device_name="PC-02")
+            self.assertTrue(own["owned"])
+            raw = remote_worker.task_input({"title": own["prompt_title"], "notes": created["notes"]})
+            self.assertIn("EMS", raw)
+
+            # 2) When JARVIS_AGY_EXE is unset and JARVIS_AGY_TO_CODEX=1, ANTIGRAVITY falls back to CODEX in DEFAULT_PROJECT_DIR
+            class FakeCodexPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.pid = 62626
+                    self.returncode = 0
+                    seen_cwds.append(Path(kwargs["cwd"]).resolve())
+                    out_idx = cmd.index("--output-last-message") + 1
+                    Path(cmd[out_idx]).write_text("EMS 腳本檢查完成", encoding="utf-8")
+
+                def communicate(self, input=None, timeout=None):
+                    return ("", "")
+
+            with patch.dict(
+                os.environ,
+                {
+                    "JARVIS_ISOLATION_VERIFIED": "1",
+                    "JARVIS_EXEC_MODE": "workspace-write",
+                    "JARVIS_AGY_EXE": "",
+                    "JARVIS_AGY_TO_CODEX": "1",
+                    "JARVIS_CODEX_EXE": str(fake_codex),
+                    "DEFAULT_PROJECT_DIR": str(ems_dir),
+                },
+            ), patch("subprocess.Popen", FakeCodexPopen):
+                engine, out = remote_worker.dispatch("ANTIGRAVITY", "檢查 EMS 電表數據收集腳本", job_p)
+
+            self.assertEqual(engine, "CODEX")
+            self.assertEqual(out, "EMS 腳本檢查完成")
+            self.assertEqual(seen_cwds, [ems_dir.resolve()])
 
 
 if __name__ == "__main__":

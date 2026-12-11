@@ -102,7 +102,7 @@ class TestAsyncWorkerAndDualPcOptimizations(unittest.TestCase):
 
             t_upd = svc.tasks().insert(
                 inbox_id,
-                {"title": "[CMD | ALL | UPDATE]", "notes": "一律使用 SUS304\n禁止硬編碼密鑰\n不可碰 EMS 系統"},
+                {"title": "[CMD | ALL | UPDATE]", "notes": "一律使用 SUS304\n禁止硬編碼密鑰\n不可碰 SCADA 系統"},
             ).execute()
             remote_worker.handle_cmd_task(svc.tasks(), inbox_id, t_upd, device_name="PC-01", root=root)
 
@@ -110,7 +110,7 @@ class TestAsyncWorkerAndDualPcOptimizations(unittest.TestCase):
             self.assertIn("一律使用 SUS304", constraints)
             self.assertIn("禁止硬編碼密鑰", constraints)
             # DENIED keyword lines are filtered out from prompt injection
-            self.assertNotIn("EMS", constraints)
+            self.assertNotIn("SCADA", constraints)
 
             # Verify dispatch("CODEXHOST", ...) injects constraints and registers/cleans thread_id
             job_p = remote_worker.job_dir("d" * 64, root=root)

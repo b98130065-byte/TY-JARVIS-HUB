@@ -38,7 +38,7 @@ ROUTES = {"ANTIGRAVITY", "CODEX", "GPT", "PIPELINE", "REVIEW"}
 HEADER = "# TY JARVIS 共用記憶\n\n> 本機記錄，禁止 Git 上傳。結果僅供審閱，不代表人工驗收。\n"
 WORKSPACE_MD_HEADER = "# TY JARVIS WORKSPACE 動態限制條件\n\n> 由雙向控制指令 `[CMD | ... | UPDATE]` 自動追加，僅供本機工作區參考。\n"
 SECRET = re.compile(r'(?i)(?:sk-[\w-]{12,}|AIza[\w-]{15,}|github_pat_[\w_]{12,}|gh[pousr]_[\w]{12,}|\b\d{6,15}:[A-Za-z0-9_-]{20,}\b|(?:authorization|api[_ -]?key|password|token)\s*[:=]\s*\S+)')
-DENIED = re.compile(r'(?i)(?:\b(?:EMS|SCADA|HONYEMS|SQL)\b|生產設備|正式系統|憑證|密碼|credentials\.json|token\.json|\.env\b)')
+DENIED = re.compile(r'(?i)(?:\b(?:SCADA|HONYEMS|SQL)\b|生產設備|正式系統|憑證|密碼|credentials\.json|token\.json|\.env\b)')
 CLI_DENIAL = re.compile(r'(?i)authentication required|permission denied|approval required|not authenticated|please log in|access denied|sandbox.{0,20}(?:unavailable|disabled)')
 CMD_RE = re.compile(r"^\[\s*CMD\s*\|\s*([^|\]]+?)\s*\|\s*([^|\]]+?)(?:\s*\|\s*([^\]]+?))?\s*\](.*)$", re.IGNORECASE)
 CODEXHOST_PREFIX_RE = re.compile(r"^\[\s*(?:(?P<device>[^|\]]+?)\s*\|\s*)?CodexHost\s*\](?P<rest>.*)$", re.IGNORECASE)
@@ -408,7 +408,7 @@ def local_reply(which, intent, p, mode=None, verifier=False, active_file=None, t
     mode = mode or exec_mode()
     job_manifest(p)
     read_only = verifier or mode == "plan"
-    project_dir = get_default_project_dir() if (which == "ANTIGRAVITY" and not verifier) else None
+    project_dir = get_default_project_dir() if (which in {"ANTIGRAVITY", "CODEX"} and not verifier) else None
     run_cwd = project_dir if project_dir is not None else p
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         "SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP",
@@ -1346,7 +1346,7 @@ def self_test():
         raise AssertionError("expected Review")
 
     assert normalize("反重力：解釋結構") == "ANTIGRAVITY:解釋結構"
-    rejected(lambda: task_input({"title": "GPT: 讀取 EMS"}))
+    rejected(lambda: task_input({"title": "GPT: 讀取 SCADA"}))
     for target in ("ANTIGRAVITY", "CODEX", "GPT", "PIPELINE"):
         assert validate_route("建立測試設計", {"route": target, "intent": "測試"}) == (target, "測試")
     rejected(lambda: validate_route("CODEX: 測試", {"route": "GPT", "intent": "測試"}))
