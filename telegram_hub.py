@@ -23,11 +23,11 @@ TELEGRAM_MSG_LIMIT = 4000
 BOT_TOKEN_RE = re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b")
 
 BRACKET_DEVICE_AGENT_RE = re.compile(
-    r"^\[\s*(?P<device>PC-?\d+|ALL)\s*\|\s*(?P<agent>[^\]]+?)\s*\]\s*(?P<rest>.*)$",
+    r"^\[\s*(?P<device>(?:PC-?)?\d+|ALL)\s*\|\s*(?P<agent>[^\]]+?)\s*\]\s*(?P<rest>.*)$",
     re.IGNORECASE | re.DOTALL,
 )
 BRACKET_DEVICE_ONLY_RE = re.compile(
-    r"^\[\s*(?P<device>PC-?\d+|ALL)\s*\]\s*(?P<rest>.*)$",
+    r"^\[\s*(?P<device>(?:PC-?)?\d+|ALL)\s*\]\s*(?P<rest>.*)$",
     re.IGNORECASE | re.DOTALL,
 )
 BRACKET_CODEXHOST_RE = re.compile(
@@ -35,8 +35,12 @@ BRACKET_CODEXHOST_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 AT_DEVICE_RE = re.compile(
-    r"^@(?P<device>PC-?\d+|ALL)(?:\s*\|\s*(?P<agent>[A-Za-z\u4e00-\u9fff]+))?(?:[\s:：,，]+(?P<rest>.*))?$",
+    r"^@(?P<device>(?:PC-?)?\d+|ALL)(?:\s*\|\s*(?P<agent>[A-Za-z\u4e00-\u9fff]+))?(?:[\s:：,，]+(?P<rest>.*))?$",
     re.IGNORECASE | re.DOTALL,
+)
+SHORT_DEVICE_PREFIX_RE = re.compile(
+    r"^(?P<device>01|02)(?:\s*[:：]\s*|\s+)(?P<rest>.+)$",
+    re.DOTALL,
 )
 AGENT_PREFIX_RE = re.compile(
     r"^(?P<agent>ANTIGRAVITY|AGY|反重力|反重立|反重利|CODEXHOST|CODEX|GPT|PIPELINE)(?:\s*[:：]\s*|\s+)(?P<rest>.+)$",
@@ -45,10 +49,12 @@ AGENT_PREFIX_RE = re.compile(
 SLASH_CMD_RE = re.compile(r"^/(?P<cmd>[a-zA-Z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s+(?P<arg>.*))?$", re.DOTALL)
 
 DEFAULT_RULES = {
-    "version": 1,
+    "version": 2,
     "hub_listener_device": DEFAULT_HUB_DEVICE,
     "devices": ["PC-01", "PC-02"],
     "device_aliases": {
+        "01": "PC-01",
+        "02": "PC-02",
         "PC01": "PC-01",
         "PC-01": "PC-01",
         "PC02": "PC-02",
@@ -68,21 +74,46 @@ DEFAULT_RULES = {
     },
     "rules": [
         {
-            "id": "cad_bipv_3d",
-            "keywords": ["BIPV", "AutoCAD", "3D", "DXF", "SolidWorks"],
+            "id": "bipv_cad_3d",
+            "keywords": [
+                "BIPV",
+                "繪圖",
+                "AutoCAD",
+                "CAD",
+                "3D",
+                "DXF",
+                "SolidWorks",
+                "Blender",
+                "壁磚",
+                "玻璃",
+                "扣件",
+                "結構膠",
+            ],
             "device": "PC-01",
             "agent": "Antigravity",
         },
         {
-            "id": "dev_ems_scripts",
-            "keywords": ["EMS", "架構", "測試", "腳本", "Python", "Git"],
-            "device": "PC-01",
-            "agent": "Codex",
+            "id": "ems_data_processing",
+            "keywords": [
+                "EMS",
+                "數據",
+                "資料處理",
+                "收集",
+                "能源",
+                "電表",
+                "Modbus",
+                "DPM",
+                "需量",
+                "台電",
+                "分析",
+            ],
+            "device": "PC-02",
+            "agent": "Antigravity",
         },
     ],
     "default": {
         "device": "PC-01",
-        "agent": "GPT",
+        "agent": "Antigravity",
     },
 }
 
@@ -157,9 +188,9 @@ def normalize_device(raw, rules=None):
         return str((cfg.get("default") or {}).get("device") or DEFAULT_HUB_DEVICE).strip().upper()
     if key in aliases:
         return str(aliases[key]).strip().upper()
-    m = re.fullmatch(r"PC-?(\d+)", key)
+    m = re.fullmatch(r"(?:PC-?)?(\d+)", key)
     if m:
-        return f"PC-{m.group(1)}"
+        return f"PC-{int(m.group(1)):02d}"
     return key
 
 
@@ -201,7 +232,7 @@ def route_message(text, rules=None, rules_path=None):
     normalized = unicodedata.normalize("NFKC", str(text or "")).strip()
     default_cfg = cfg.get("default") or {}
     default_device = normalize_device(default_cfg.get("device", DEFAULT_HUB_DEVICE), cfg)
-    default_agent = normalize_agent(default_cfg.get("agent", "GPT"), cfg)
+    default_agent = normalize_agent(default_cfg.get("agent", "Antigravity"), cfg)
 
     device = None
     agent = None
@@ -209,7 +240,7 @@ def route_message(text, rules=None, rules_path=None):
     matched_rule = "default"
     matched_keyword = None
 
-    # Priority 1: Explicit [PC-01 | Agent] prefix
+    # Priority 1: Explicit [PC-01 | Agent] / [01 | Agent] prefix
     m_ba = BRACKET_DEVICE_AGENT_RE.match(normalized)
     if m_ba:
         device = normalize_device(m_ba.group("device"), cfg)
@@ -217,9 +248,10 @@ def route_message(text, rules=None, rules_path=None):
         task_text = (m_ba.group("rest") or "").strip()
         matched_rule = "explicit_bracket"
     else:
-        # Priority 2: Explicit [PC-01] or @PC01 prefix
+        # Priority 2: Explicit [PC-01]/[01], @PC01/@01, or short 01/02 prefix
         m_bd = BRACKET_DEVICE_ONLY_RE.match(normalized)
         m_at = AT_DEVICE_RE.match(normalized) if not m_bd else None
+        m_sh = SHORT_DEVICE_PREFIX_RE.match(normalized) if (not m_bd and not m_at) else None
         if m_bd:
             device = normalize_device(m_bd.group("device"), cfg)
             task_text = (m_bd.group("rest") or "").strip()
@@ -232,6 +264,10 @@ def route_message(text, rules=None, rules_path=None):
             else:
                 matched_rule = "explicit_mention"
             task_text = (m_at.group("rest") or "").strip()
+        elif m_sh:
+            device = normalize_device(m_sh.group("device"), cfg)
+            task_text = (m_sh.group("rest") or "").strip()
+            matched_rule = "explicit_short"
         elif BRACKET_CODEXHOST_RE.match(normalized):
             m_ch = BRACKET_CODEXHOST_RE.match(normalized)
             device = default_device
@@ -776,7 +812,7 @@ class TelegramCommandHub:
             return normalize_device(default_target, rules), ""
         parts = raw.split(None, 1)
         first = parts[0].lstrip("@").upper()
-        if first in (rules.get("device_aliases") or {}) or re.fullmatch(r"PC-?\d+|ALL", first):
+        if first in (rules.get("device_aliases") or {}) or re.fullmatch(r"(?:PC-?)?\d+|ALL", first):
             return normalize_device(first, rules), (parts[1].strip() if len(parts) > 1 else "")
         return normalize_device(default_target, rules), raw
 
@@ -845,7 +881,7 @@ class TelegramCommandHub:
                 help_text = (
                     "🤖 TY-JARVIS 指揮部指令說明\n"
                     "• 直接輸入自然口語任務：自動依 routing_rules.json 分流派工\n"
-                    "• 明確指定主機/代理：[PC-02 | Codex] 任務內容 或 @PC02 任務內容\n"
+                    "• 明確指定主機/代理：01 任務 / 02: 任務 / [01] / [02] / @01 / @02 / [PC-02 | Codex]\n"
                     "• /status：查看 PC-01 / PC-02 心跳與執行中任務卡片\n"
                     "• /stop [PC-01|PC-02|ALL]：停止指定主機執行中任務\n"
                     "• /approve [PC-01|PC-02|ALL] [備註]：核准放行待確認任務"

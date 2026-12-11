@@ -104,13 +104,20 @@ class TestTelegramWhitelistAndRouting(unittest.TestCase):
             self.assertFalse(telegram_hub.is_authorized_update(ok_msg))
 
     def test_keyword_routing_from_routing_rules_json(self):
-        # CAD / 3D keywords -> PC-01 | Antigravity
+        # Rule 1: BIPV / CAD / 3D keywords -> PC-01 | Antigravity (case-insensitive)
         for sample, kw in [
-            ("幫我產生 BIPV 立面配置草圖", "BIPV"),
-            ("開啟 AutoCAD 繪製管線平面圖", "AutoCAD"),
-            ("建立 3D 結構檢討模型", "3D"),
-            ("匯出 2D DXF 工程圖", "DXF"),
-            ("調整 SolidWorks 鈑金零件參數", "SolidWorks"),
+            ("幫我產生 bipv 立面配置草圖", "BIPV"),
+            ("請協助完成立面繪圖作業", "繪圖"),
+            ("開啟 autocad 檢視平面配置", "AutoCAD"),
+            ("輸出最新 cad 零件圖", "CAD"),
+            ("建立 3d 模型視角", "3D"),
+            ("匯出 2D dxf 工程檔", "DXF"),
+            ("調整 solidworks 鈑金參數", "SolidWorks"),
+            ("用 blender 輸出渲染預覽", "Blender"),
+            ("確認 600x600 壁磚模組間距", "壁磚"),
+            ("檢核強化玻璃厚度規格", "玻璃"),
+            ("修改鋁合金扣件鎖附位置", "扣件"),
+            ("標註耐候結構膠斷面尺寸", "結構膠"),
         ]:
             dec = telegram_hub.route_message(sample)
             self.assertEqual(dec["device"], "PC-01", sample)
@@ -118,44 +125,93 @@ class TestTelegramWhitelistAndRouting(unittest.TestCase):
             self.assertEqual(dec["matched_keyword"], kw, sample)
             self.assertTrue(dec["inbox_title"].startswith("[PC-01 | Antigravity] "), sample)
 
-        # Dev / script keywords -> PC-01 | Codex
+        # Rule 2: EMS / data collection & processing keywords -> PC-02 | Antigravity (case-insensitive)
         for sample, kw in [
-            ("檢視 EMS 資料轉換規格", "EMS"),
-            ("重構專案模組架構", "架構"),
-            ("補齊離線單元測試", "測試"),
-            ("寫一個批次整理腳本", "腳本"),
-            ("最佳化 Python 排程程式", "Python"),
-            ("整理 Git 分支與提交紀錄", "Git"),
+            ("檢視 ems 系統介面規格", "EMS"),
+            ("彙整今日用電數據報表", "數據"),
+            ("執行批次資料處理流程", "資料處理"),
+            ("啟動感測器點位收集排程", "收集"),
+            ("盤點全廠能源使用效率", "能源"),
+            ("讀取智慧電表累積度數", "電表"),
+            ("測試 modbus RTU 輪詢間隔", "Modbus"),
+            ("檢查 dpm 電力表暫存器", "DPM"),
+            ("計算本月最高需量預警值", "需量"),
+            ("核對台電時間電價費率表", "台電"),
+            ("產出異常負載趨勢分析", "分析"),
+        ]:
+            dec = telegram_hub.route_message(sample)
+            self.assertEqual(dec["device"], "PC-02", sample)
+            self.assertEqual(dec["agent"], "Antigravity", sample)
+            self.assertEqual(dec["matched_keyword"], kw, sample)
+            self.assertTrue(dec["inbox_title"].startswith("[PC-02 | Antigravity] "), sample)
+
+        # Fallback: unmatched text -> PC-01 | Antigravity
+        fb = telegram_hub.route_message("幫我整理今天下午會議紀錄")
+        self.assertEqual(fb["device"], "PC-01")
+        self.assertEqual(fb["agent"], "Antigravity")
+        self.assertEqual(fb["matched_rule"], "default")
+        self.assertIsNone(fb["matched_keyword"])
+
+    def test_explicit_prefix_short_aliases_and_at_mention_override_keywords(self):
+        # Short prefixes for PC-01 (even if message mentions EMS/數據)
+        for sample, expected_text in [
+            ("01 檢查圖面", "檢查圖面"),
+            ("01: 修改尺寸", "修改尺寸"),
+            ("01：確認數據對照表", "確認數據對照表"),
+            ("[01] 調整模組配置", "調整模組配置"),
+            ("@01 檢視台電對照資料", "檢視台電對照資料"),
         ]:
             dec = telegram_hub.route_message(sample)
             self.assertEqual(dec["device"], "PC-01", sample)
-            self.assertEqual(dec["agent"], "Codex", sample)
-            self.assertEqual(dec["matched_keyword"], kw, sample)
-            self.assertTrue(dec["inbox_title"].startswith("[PC-01 | Codex] "), sample)
+            self.assertEqual(dec["agent"], "Antigravity", sample)
+            self.assertEqual(dec["task_text"], expected_text, sample)
+            self.assertEqual(dec["inbox_title"], f"[PC-01 | Antigravity] {expected_text}", sample)
 
-    def test_explicit_prefix_and_at_mention_override_keywords(self):
-        # Explicit [PC-02 | Codex] overrides BIPV keyword
+        # Short prefixes for PC-02 (even if message mentions BIPV/3D)
+        for sample, expected_text in [
+            ("02 彙整今日數據", "彙整今日數據"),
+            ("02: 檢查點位", "檢查點位"),
+            ("02：整理 BIPV 發電紀錄", "整理 BIPV 發電紀錄"),
+            ("[02] 檢討電表異常", "檢討電表異常"),
+            ("@02 檢查 3D 感測資料", "檢查 3D 感測資料"),
+        ]:
+            dec = telegram_hub.route_message(sample)
+            self.assertEqual(dec["device"], "PC-02", sample)
+            self.assertEqual(dec["agent"], "Antigravity", sample)
+            self.assertEqual(dec["task_text"], expected_text, sample)
+            self.assertEqual(dec["inbox_title"], f"[PC-02 | Antigravity] {expected_text}", sample)
+
+        # Explicit agent with short/full prefixes still honored
         d1 = telegram_hub.route_message("[PC-02 | Codex] 檢查 BIPV 參數表格")
         self.assertEqual(d1["device"], "PC-02")
         self.assertEqual(d1["agent"], "Codex")
         self.assertEqual(d1["task_text"], "檢查 BIPV 參數表格")
         self.assertEqual(d1["inbox_title"], "[PC-02 | Codex] 檢查 BIPV 參數表格")
 
-        # Explicit [PC-01 | Antigravity] overrides Python keyword
-        d2 = telegram_hub.route_message("[PC-01 | Antigravity] 用 Python 產生模型預覽")
-        self.assertEqual(d2["device"], "PC-01")
-        self.assertEqual(d2["agent"], "Antigravity")
+        d2 = telegram_hub.route_message("[02 | Codex] 執行點位檢查腳本")
+        self.assertEqual(d2["device"], "PC-02")
+        self.assertEqual(d2["agent"], "Codex")
+        self.assertEqual(d2["task_text"], "執行點位檢查腳本")
 
-        # @PC02 + keyword auto-selects agent while honoring PC-02
-        d3 = telegram_hub.route_message("@PC02 繪製 BIPV 3D 結構圖")
+        d3 = telegram_hub.route_message("02 CODEX: 驗證 Modbus 讀取")
         self.assertEqual(d3["device"], "PC-02")
-        self.assertEqual(d3["agent"], "Antigravity")
-        self.assertEqual(d3["inbox_title"], "[PC-02 | Antigravity] 繪製 BIPV 3D 結構圖")
+        self.assertEqual(d3["agent"], "Codex")
+        self.assertEqual(d3["task_text"], "驗證 Modbus 讀取")
 
-        # @PC01 + Codex keyword
-        d4 = telegram_hub.route_message("@PC01 幫我跑單元測試並檢查 Git 狀態")
-        self.assertEqual(d4["device"], "PC-01")
-        self.assertEqual(d4["agent"], "Codex")
+        # Leading numbers that are NOT 01/02 aliases must NOT be stripped
+        d_num = telegram_hub.route_message("01.5mm 玻璃厚度確認")
+        self.assertEqual(d_num["device"], "PC-01")
+        self.assertEqual(d_num["task_text"], "01.5mm 玻璃厚度確認")
+
+        # Full @PC02 / @PC01 compatibility
+        d4 = telegram_hub.route_message("@PC02 繪製 BIPV 3D 結構圖")
+        self.assertEqual(d4["device"], "PC-02")
+        self.assertEqual(d4["agent"], "Antigravity")
+        self.assertEqual(d4["inbox_title"], "[PC-02 | Antigravity] 繪製 BIPV 3D 結構圖")
+
+        d5 = telegram_hub.route_message("@PC01 CODEX: 整理單元測試")
+        self.assertEqual(d5["device"], "PC-01")
+        self.assertEqual(d5["agent"], "Codex")
 
     def test_custom_routing_rules_can_switch_cad_to_pc02(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -555,6 +611,54 @@ class TestTelegramNotificationsAndWorkerIntegration(unittest.TestCase):
             self.assertIn("ERROR: invalid model", err_msg)
             self.assertNotIn("sk-secretvalue1234567890", err_msg)
             self.assertIn("[REDACTED]", err_msg)
+
+    def test_default_project_dir_sets_antigravity_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "WORKSPACE"
+            proj_dir = Path(tmp) / "BIPV_Wall_600x600"
+            proj_dir.mkdir()
+            job_p = remote_worker.job_dir("f" * 64, root=root)
+            fake_exe = Path(tmp) / "agy.exe"
+            fake_exe.write_bytes(b"MZ")
+            seen_cwds = []
+
+            class FakeAgyPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.pid = 61616
+                    self.returncode = 0
+                    seen_cwds.append(Path(kwargs["cwd"]).resolve())
+
+                def communicate(self, input=None, timeout=None):
+                    return (json.dumps({"response": "BIPV 專案檢查完成"}), "")
+
+            with patch.dict(
+                os.environ,
+                {
+                    "JARVIS_ISOLATION_VERIFIED": "1",
+                    "JARVIS_EXEC_MODE": "workspace-write",
+                    "JARVIS_AGY_EXE": str(fake_exe),
+                    "DEFAULT_PROJECT_DIR": str(proj_dir),
+                },
+            ), patch("subprocess.Popen", FakeAgyPopen):
+                out = remote_worker.local_reply("ANTIGRAVITY", "檢查玻璃壁磚尺寸", job_p)
+
+            self.assertEqual(out, "BIPV 專案檢查完成")
+            self.assertEqual(seen_cwds, [proj_dir.resolve()])
+
+            # Without DEFAULT_PROJECT_DIR, Antigravity falls back to isolated job dir
+            seen_cwds.clear()
+            with patch.dict(
+                os.environ,
+                {
+                    "JARVIS_ISOLATION_VERIFIED": "1",
+                    "JARVIS_EXEC_MODE": "workspace-write",
+                    "JARVIS_AGY_EXE": str(fake_exe),
+                    "DEFAULT_PROJECT_DIR": "",
+                },
+            ), patch("subprocess.Popen", FakeAgyPopen):
+                remote_worker.local_reply("ANTIGRAVITY", "檢查玻璃壁磚尺寸", job_p)
+
+            self.assertEqual(seen_cwds, [job_p.resolve()])
 
 
 if __name__ == "__main__":

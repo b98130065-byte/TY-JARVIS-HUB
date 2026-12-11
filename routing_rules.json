@@ -1,8 +1,10 @@
 {
-  "version": 1,
+  "version": 2,
   "hub_listener_device": "PC-01",
   "devices": ["PC-01", "PC-02"],
   "device_aliases": {
+    "01": "PC-01",
+    "02": "PC-02",
     "PC01": "PC-01",
     "PC-01": "PC-01",
     "PC02": "PC-02",
@@ -22,22 +24,47 @@
   },
   "rules": [
     {
-      "id": "cad_bipv_3d",
-      "description": "BIPV / AutoCAD / 3D / DXF / SolidWorks 建模與工程圖任務（如需改由第二台主機執行，將 device 改為 PC-02 即可）",
-      "keywords": ["BIPV", "AutoCAD", "3D", "DXF", "SolidWorks"],
+      "id": "bipv_cad_3d",
+      "description": "BIPV 玻璃壁磚設計、CAD 繪圖與 3D 建模任務 → PC-01 | Antigravity",
+      "keywords": [
+        "BIPV",
+        "繪圖",
+        "AutoCAD",
+        "CAD",
+        "3D",
+        "DXF",
+        "SolidWorks",
+        "Blender",
+        "壁磚",
+        "玻璃",
+        "扣件",
+        "結構膠"
+      ],
       "device": "PC-01",
       "agent": "Antigravity"
     },
     {
-      "id": "dev_ems_scripts",
-      "description": "EMS / 架構 / 測試 / 腳本 / Python / Git 程式開發與驗證任務",
-      "keywords": ["EMS", "架構", "測試", "腳本", "Python", "Git"],
-      "device": "PC-01",
-      "agent": "Codex"
+      "id": "ems_data_processing",
+      "description": "EMS 能源管理系統、數據收集與資料處理任務 → PC-02 | Antigravity",
+      "keywords": [
+        "EMS",
+        "數據",
+        "資料處理",
+        "收集",
+        "能源",
+        "電表",
+        "Modbus",
+        "DPM",
+        "需量",
+        "台電",
+        "分析"
+      ],
+      "device": "PC-02",
+      "agent": "Antigravity"
     }
   ],
   "default": {
     "device": "PC-01",
-    "agent": "GPT"
+    "agent": "Antigravity"
   }
 }
