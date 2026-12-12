@@ -541,9 +541,13 @@ def extract_github_url(text):
 
 
 def get_sandbox_eval_dir(rules_path=None):
-    cfg = telegram_hub.load_routing_rules(rules_path)
-    raw = str(cfg.get("sandbox_dir") or "").strip()
-    base = Path(raw) if raw else (ROOT / "sandbox_eval")
+    env_override = os.environ.get("SANDBOX_EVAL_DIR", "").strip()
+    if env_override:
+        base = Path(env_override)
+    else:
+        cfg = telegram_hub.load_routing_rules(rules_path)
+        raw = str(cfg.get("sandbox_dir") or "").strip()
+        base = Path(raw) if raw else (ROOT / "sandbox_eval")
     base.mkdir(parents=True, exist_ok=True)
     return base.resolve()
 
