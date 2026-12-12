@@ -82,7 +82,13 @@ def env_load(root=None):
 
 def clean(s):
     s = "" if s is None else str(s)
-    for k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "TELEGRAM_BOT_TOKEN"):
+    for k in (
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "ANTIGRAVITY_CSRF_TOKEN",
+        "JARVIS_ANTIGRAVITY_CSRF_TOKEN",
+    ):
         if os.environ.get(k):
             s = s.replace(os.environ[k], "[REDACTED]")
     return SECRET.sub("[REDACTED]", s)
