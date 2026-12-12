@@ -1,6 +1,7 @@
 import argparse
 import datetime as dt
 import json
+import mimetypes
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+import uuid
 
 import status_reporter
 
@@ -54,9 +56,16 @@ AGENT_PREFIX_RE = re.compile(
 SLASH_CMD_RE = re.compile(r"^/(?P<cmd>[a-zA-Z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s+(?P<arg>.*))?$", re.DOTALL)
 
 DEFAULT_RULES = {
-    "version": 2,
+    "version": 3,
     "hub_listener_device": DEFAULT_HUB_DEVICE,
     "devices": ["PC-01", "PC-02"],
+    "sandbox_dir": r"C:\TY_JARVIS\sandbox_eval",
+    "machine_overrides": {
+        "@PC-01": "PC-01",
+        "@PC-02": "PC-02",
+        "給01": "PC-01",
+        "給02": "PC-02",
+    },
     "device_aliases": {
         "01": "PC-01",
         "02": "PC-02",
@@ -65,6 +74,16 @@ DEFAULT_RULES = {
         "PC02": "PC-02",
         "PC-02": "PC-02",
         "ALL": "ALL",
+    },
+    "device_projects": {
+        "PC-01": {
+            "project_dir": r"C:\Projects\BIPV_Wall_600x600",
+            "default_engine": "Antigravity",
+        },
+        "PC-02": {
+            "project_dir": r"C:\Projects\EMS_System_Project",
+            "default_engine": "Codex",
+        },
     },
     "agent_aliases": {
         "ANTIGRAVITY": "Antigravity",
@@ -80,6 +99,7 @@ DEFAULT_RULES = {
     "rules": [
         {
             "id": "bipv_cad_3d",
+            "project_dir": r"C:\Projects\BIPV_Wall_600x600",
             "keywords": [
                 "BIPV",
                 "繪圖",
@@ -87,8 +107,11 @@ DEFAULT_RULES = {
                 "CAD",
                 "3D",
                 "DXF",
+                "ezdxf",
                 "SolidWorks",
                 "Blender",
+                "夾具",
+                "渲染",
                 "壁磚",
                 "玻璃",
                 "扣件",
@@ -99,21 +122,28 @@ DEFAULT_RULES = {
         },
         {
             "id": "ems_data_processing",
+            "project_dir": r"C:\Projects\EMS_System_Project",
             "keywords": [
                 "EMS",
+                "數據採集",
                 "數據",
                 "資料處理",
                 "收集",
                 "能源",
+                "電錶",
                 "電表",
                 "Modbus",
+                "SCADA",
+                "PLC",
+                "空壓機",
+                "冰水機",
                 "DPM",
                 "需量",
                 "台電",
                 "分析",
             ],
             "device": "PC-02",
-            "agent": "Antigravity",
+            "agent": "Codex",
         },
     ],
     "default": {
@@ -166,7 +196,18 @@ def load_routing_rules(path=None):
         if not isinstance(data, dict):
             return json.loads(json.dumps(DEFAULT_RULES))
         merged = json.loads(json.dumps(DEFAULT_RULES))
-        for key in ("version", "hub_listener_device", "devices", "device_aliases", "agent_aliases", "rules", "default"):
+        for key in (
+            "version",
+            "hub_listener_device",
+            "devices",
+            "sandbox_dir",
+            "machine_overrides",
+            "device_aliases",
+            "device_projects",
+            "agent_aliases",
+            "rules",
+            "default",
+        ):
             if key in data:
                 merged[key] = data[key]
         return merged
@@ -232,6 +273,30 @@ def _extract_leading_agent(text, rules):
     return normalize_agent(m.group("agent"), rules), (m.group("rest") or "").strip()
 
 
+def _match_machine_override(text, rules):
+    overrides = (rules or {}).get("machine_overrides") or {}
+    if not overrides or not text:
+        return None, text
+    # Sort longest token first so "@PC-01" matches before shorter tokens
+    for raw_token in sorted(overrides.keys(), key=lambda s: len(str(s)), reverse=True):
+        token = unicodedata.normalize("NFKC", str(raw_token)).strip()
+        if not token:
+            continue
+        pat = re.compile(
+            r"^" + re.escape(token) + r"(?:[\s:：,，]+(?P<rest>.*)|(?P<rest2>.*))$",
+            re.IGNORECASE | re.DOTALL,
+        )
+        m = pat.match(text)
+        if m:
+            has_sep = m.group("rest") is not None
+            rest = m.group("rest") if has_sep else (m.group("rest2") or "")
+            # Without separator, require ASCII word boundary (e.g. avoid "@PC-010" matching "@PC-01")
+            if not has_sep and token[-1].isascii() and token[-1].isalnum() and rest and rest[0].isascii() and rest[0].isalnum():
+                continue
+            return normalize_device(overrides[raw_token], rules), rest.strip()
+    return None, text
+
+
 def route_message(text, rules=None, rules_path=None):
     cfg = rules if rules is not None else load_routing_rules(rules_path)
     normalized = unicodedata.normalize("NFKC", str(text or "")).strip()
@@ -253,10 +318,11 @@ def route_message(text, rules=None, rules_path=None):
         task_text = (m_ba.group("rest") or "").strip()
         matched_rule = "explicit_bracket"
     else:
-        # Priority 2: Explicit [PC-01]/[01], @PC01/@01, or short 01/02 prefix
+        # Priority 2: Explicit [PC-01]/[01], machine_overrides (給01/給02/@PC-01/@PC-02), @PC01/@01, or short 01/02
         m_bd = BRACKET_DEVICE_ONLY_RE.match(normalized)
         m_at = AT_DEVICE_RE.match(normalized) if not m_bd else None
-        m_sh = SHORT_DEVICE_PREFIX_RE.match(normalized) if (not m_bd and not m_at) else None
+        ov_dev, ov_rest = _match_machine_override(normalized, cfg) if (not m_bd and not m_at) else (None, normalized)
+        m_sh = SHORT_DEVICE_PREFIX_RE.match(normalized) if (not m_bd and not m_at and not ov_dev) else None
         if m_bd:
             device = normalize_device(m_bd.group("device"), cfg)
             task_text = (m_bd.group("rest") or "").strip()
@@ -269,6 +335,10 @@ def route_message(text, rules=None, rules_path=None):
             else:
                 matched_rule = "explicit_mention"
             task_text = (m_at.group("rest") or "").strip()
+        elif ov_dev:
+            device = ov_dev
+            task_text = ov_rest
+            matched_rule = "explicit_override"
         elif m_sh:
             device = normalize_device(m_sh.group("device"), cfg)
             task_text = (m_sh.group("rest") or "").strip()
@@ -293,15 +363,20 @@ def route_message(text, rules=None, rules_path=None):
     if device is None or agent is None:
         rule, kw = _match_keyword_rule(task_text or normalized, cfg)
         if rule is not None:
+            rule_dev = normalize_device(rule.get("device"), cfg)
             if device is None:
-                device = normalize_device(rule.get("device"), cfg)
-            if agent is None:
+                device = rule_dev
+            if agent is None and device == rule_dev:
                 agent = normalize_agent(rule.get("agent"), cfg)
             matched_keyword = kw
             if matched_rule == "default":
                 matched_rule = str(rule.get("id") or "keyword")
 
     device = device or default_device
+    if agent is None:
+        dev_proj = (cfg.get("device_projects") or {}).get(device) or {}
+        if dev_proj.get("default_engine"):
+            agent = normalize_agent(dev_proj["default_engine"], cfg)
     agent = agent or default_agent
     task_text = task_text or normalized
     inbox_title = f"[{device} | {agent}] {task_text}".strip()
@@ -391,6 +466,23 @@ def build_wait_keyboard(device_name="PC-01"):
                 {"text": "✅ 核准放行", "callback_data": f"approve:{dev}"},
                 {"text": "🔍 查詢進度", "callback_data": "status:refresh"},
                 {"text": f"🛑 停止 {dev} 任務", "callback_data": f"stop:{dev}"},
+            ]
+        ]
+    }
+
+
+def build_eval_keyboard(device_name="PC-01", sandbox_name=None):
+    dev = normalize_device(device_name)
+    clean_cb = f"clean_sandbox:{dev}"
+    if sandbox_name:
+        candidate = f"clean_sandbox:{dev}:{str(sandbox_name).strip()}"
+        if len(candidate.encode("utf-8")) <= 64:
+            clean_cb = candidate
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "✅ 核准正式執行", "callback_data": f"approve:{dev}"},
+                {"text": "🗑️ 清除評估沙盒", "callback_data": clean_cb},
             ]
         ]
     }
@@ -593,6 +685,78 @@ class TelegramBotClient:
             payload["parse_mode"] = parse_mode
         return self.api_call("sendMessage", payload=payload, timeout=timeout)
 
+    def send_photo(self, photo_path, caption="", chat_id=None, reply_markup=None, timeout=20):
+        if not self.token:
+            raise TelegramHubError("TELEGRAM_BOT_TOKEN is not configured")
+        target_chat = get_chat_id(chat_id if chat_id is not None else self.default_chat_id)
+        if not target_chat:
+            raise TelegramHubError("TELEGRAM_CHAT_ID is not configured")
+        p = Path(photo_path)
+        if not p.is_file():
+            raise TelegramHubError(f"Photo file not found: {p.name}")
+        boundary = f"----JarvisBoundary{uuid.uuid4().hex}"
+        parts = []
+
+        def _add_field(name, value):
+            parts.append(f"--{boundary}\r\n".encode("ascii"))
+            parts.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+            parts.append(str(value).encode("utf-8"))
+            parts.append(b"\r\n")
+
+        _add_field("chat_id", target_chat)
+        if caption:
+            safe_cap = redact_secrets(caption)
+            if len(safe_cap) > 1024:
+                safe_cap = safe_cap[:1023] + "…"
+            _add_field("caption", safe_cap)
+        if reply_markup is not None:
+            _add_field("reply_markup", json.dumps(reply_markup, ensure_ascii=False))
+
+        mime_type = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+        safe_filename = re.sub(r'["\r\n\\]', "_", p.name)
+        parts.append(f"--{boundary}\r\n".encode("ascii"))
+        parts.append(
+            f'Content-Disposition: form-data; name="photo"; filename="{safe_filename}"\r\n'.encode("utf-8")
+        )
+        parts.append(f"Content-Type: {mime_type}\r\n\r\n".encode("ascii"))
+        parts.append(p.read_bytes())
+        parts.append(b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode("ascii"))
+        body = b"".join(parts)
+
+        url = f"{self.api_base}/bot{self.token}/sendPhoto"
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        try:
+            with self._open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            raise TelegramHubError(
+                f"Telegram API sendPhoto HTTP {exc.code}: {redact_secrets(err_body)[:200]}"
+            ) from None
+        except Exception as exc:
+            raise TelegramHubError(
+                f"Telegram API sendPhoto request failed: {redact_secrets(str(exc))[:200]}"
+            ) from None
+
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise TelegramHubError("Telegram API sendPhoto returned non-JSON response") from None
+        if not isinstance(data, dict) or not data.get("ok"):
+            desc = redact_secrets(str(data.get("description", "unknown error"))) if isinstance(data, dict) else "invalid"
+            raise TelegramHubError(f"Telegram API sendPhoto error: {desc}")
+        return data.get("result")
+
     def answer_callback_query(self, callback_query_id, text="", show_alert=False, timeout=10):
         payload = {
             "callback_query_id": str(callback_query_id),
@@ -685,6 +849,9 @@ def notify_task_status(
     dedup=True,
     dedup_store_path=None,
     quota_info=None,
+    photo_paths=None,
+    sandbox_name=None,
+    include_eval_buttons=True,
 ):
     injected_client = client
     if client is None:
@@ -723,13 +890,14 @@ def notify_task_status(
         notes=notes,
         quota_info=resolved_quota,
     )
-    reply_markup = (
-        build_wait_keyboard(device_name=device_name)
-        if norm in {"WAIT", "WAITING", "APPROVAL", "NEEDS_APPROVAL"}
-        else None
-    )
+    if norm in {"WAIT", "WAITING", "APPROVAL", "NEEDS_APPROVAL"}:
+        reply_markup = build_wait_keyboard(device_name=device_name)
+    elif norm in {"DONE", "COMPLETED", "PASS"} and include_eval_buttons:
+        reply_markup = build_eval_keyboard(device_name=device_name, sandbox_name=sandbox_name)
+    else:
+        reply_markup = None
     try:
-        return client.send_message(text, reply_markup=reply_markup, timeout=timeout)
+        res = client.send_message(text, reply_markup=reply_markup, timeout=timeout)
     except Exception:
         if dedup_keys:
             with _NOTIFY_DEDUP_LOCK:
@@ -739,6 +907,19 @@ def notify_task_status(
                         store.pop(key, None)
                 _save_notify_dedup_store(store, store_path)
         raise
+
+    if photo_paths and norm in {"DONE", "COMPLETED", "PASS"} and hasattr(client, "send_photo"):
+        valid_photos = [
+            Path(p) for p in photo_paths
+            if p and Path(p).is_file() and Path(p).suffix.lower() in {".png", ".jpg", ".jpeg"}
+        ][:5]
+        for idx, photo in enumerate(valid_photos, 1):
+            try:
+                cap = f"🖼️ 渲染示意圖 ({idx}/{len(valid_photos)}) · {photo.name}"
+                client.send_photo(photo, caption=cap, timeout=max(15, int(timeout)))
+            except Exception as exc:
+                print(f"TELEGRAM PHOTO WARN ({type(exc).__name__})", flush=True)
+    return res
 
 
 def send_ready_message(text="🚀 TY-JARVIS 指揮部已連線就緒", client=None):
@@ -996,6 +1177,16 @@ class TelegramCommandHub:
             if cb_id:
                 self.client.answer_callback_query(cb_id, text=f"已核准放行 {target}")
             return self._handle_approve(target, "Telegram 按鈕一鍵核准放行")
+        if data.startswith("clean_sandbox:"):
+            parts = data.split(":", 2)
+            target = normalize_device(parts[1] if len(parts) > 1 and parts[1] else "PC-01")
+            sb_name = parts[2].strip() if len(parts) > 2 else ""
+            if cb_id:
+                self.client.answer_callback_query(cb_id, text=f"已觸發清除 {target} 評估沙盒")
+            summary = self.control_action_fn("CLEAN_SANDBOX", target, sb_name)
+            msg = f"🗑️ 評估沙盒清理指令已送出（目標：{target}）\n{summary}"
+            self.client.send_message(msg, chat_id=self.allowed_chat_id)
+            return {"handled": True, "action": "clean_sandbox", "target": target, "summary": summary}
         if cb_id:
             self.client.answer_callback_query(cb_id, text="未支援的操作按鈕")
         return {"handled": False, "reason": "unknown_callback", "data": data}

@@ -1,7 +1,14 @@
 {
-  "version": 2,
+  "version": 3,
   "hub_listener_device": "PC-01",
   "devices": ["PC-01", "PC-02"],
+  "sandbox_dir": "C:\\TY_JARVIS\\sandbox_eval",
+  "machine_overrides": {
+    "@PC-01": "PC-01",
+    "@PC-02": "PC-02",
+    "給01": "PC-01",
+    "給02": "PC-02"
+  },
   "device_aliases": {
     "01": "PC-01",
     "02": "PC-02",
@@ -10,6 +17,16 @@
     "PC02": "PC-02",
     "PC-02": "PC-02",
     "ALL": "ALL"
+  },
+  "device_projects": {
+    "PC-01": {
+      "project_dir": "C:\\Projects\\BIPV_Wall_600x600",
+      "default_engine": "Antigravity"
+    },
+    "PC-02": {
+      "project_dir": "C:\\Projects\\EMS_System_Project",
+      "default_engine": "Codex"
+    }
   },
   "agent_aliases": {
     "ANTIGRAVITY": "Antigravity",
@@ -26,6 +43,7 @@
     {
       "id": "bipv_cad_3d",
       "description": "BIPV 玻璃壁磚設計、CAD 繪圖與 3D 建模任務 → PC-01 | Antigravity",
+      "project_dir": "C:\\Projects\\BIPV_Wall_600x600",
       "keywords": [
         "BIPV",
         "繪圖",
@@ -33,8 +51,11 @@
         "CAD",
         "3D",
         "DXF",
+        "ezdxf",
         "SolidWorks",
         "Blender",
+        "夾具",
+        "渲染",
         "壁磚",
         "玻璃",
         "扣件",
@@ -45,22 +66,29 @@
     },
     {
       "id": "ems_data_processing",
-      "description": "EMS 能源管理系統、數據收集與資料處理任務 → PC-02 | Antigravity",
+      "description": "EMS 能源管理系統、數據採集與資料處理任務 → PC-02 | Codex",
+      "project_dir": "C:\\Projects\\EMS_System_Project",
       "keywords": [
         "EMS",
+        "數據採集",
         "數據",
         "資料處理",
         "收集",
         "能源",
+        "電錶",
         "電表",
         "Modbus",
+        "SCADA",
+        "PLC",
+        "空壓機",
+        "冰水機",
         "DPM",
         "需量",
         "台電",
         "分析"
       ],
       "device": "PC-02",
-      "agent": "Antigravity"
+      "agent": "Codex"
     }
   ],
   "default": {

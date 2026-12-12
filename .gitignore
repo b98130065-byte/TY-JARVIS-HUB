@@ -3,5 +3,7 @@ token.json
 .env
 active_tasks.json
 __pycache__/
+.venv/
+sandbox_eval/
 WORKSPACE/*
 !WORKSPACE/.gitkeep

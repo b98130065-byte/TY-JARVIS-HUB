@@ -28,6 +28,7 @@ class FakeTelegramClient:
     def __init__(self, updates=None):
         self.updates = list(updates or [])
         self.sent_messages = []
+        self.sent_photos = []
         self.answered_callbacks = []
         self.get_updates_calls = []
 
@@ -47,6 +48,17 @@ class FakeTelegramClient:
         }
         self.sent_messages.append(msg)
         return msg
+
+    def send_photo(self, photo_path, caption="", chat_id=None, reply_markup=None, timeout=20):
+        rec = {
+            "message_id": len(self.sent_photos) + 500,
+            "chat_id": str(chat_id or ALLOWED_CHAT),
+            "photo_path": str(photo_path),
+            "caption": telegram_hub.redact_secrets(caption),
+            "reply_markup": reply_markup,
+        }
+        self.sent_photos.append(rec)
+        return rec
 
     def answer_callback_query(self, callback_query_id, text="", show_alert=False, timeout=10):
         ans = {
@@ -126,15 +138,20 @@ class TestTelegramWhitelistAndRouting(unittest.TestCase):
             self.assertEqual(dec["matched_keyword"], kw, sample)
             self.assertTrue(dec["inbox_title"].startswith("[PC-01 | Antigravity] "), sample)
 
-        # Rule 2: EMS / data collection & processing keywords -> PC-02 | Antigravity (case-insensitive)
+        # Rule 2: EMS / data collection & processing keywords -> PC-02 | Codex (case-insensitive)
         for sample, kw in [
             ("檢視 ems 系統介面規格", "EMS"),
+            ("啟動數據採集排程", "數據採集"),
             ("彙整今日用電數據報表", "數據"),
             ("執行批次資料處理流程", "資料處理"),
             ("啟動感測器點位收集排程", "收集"),
             ("盤點全廠能源使用效率", "能源"),
+            ("讀取智慧電錶累積度數", "電錶"),
             ("讀取智慧電表累積度數", "電表"),
             ("測試 modbus RTU 輪詢間隔", "Modbus"),
+            ("檢查 plc 感測器訊號", "PLC"),
+            ("檢查空壓機耗電曲線", "空壓機"),
+            ("檢查冰水機運轉效率", "冰水機"),
             ("檢查 dpm 電力表暫存器", "DPM"),
             ("計算本月最高需量預警值", "需量"),
             ("核對台電時間電價費率表", "台電"),
@@ -142,9 +159,9 @@ class TestTelegramWhitelistAndRouting(unittest.TestCase):
         ]:
             dec = telegram_hub.route_message(sample)
             self.assertEqual(dec["device"], "PC-02", sample)
-            self.assertEqual(dec["agent"], "Antigravity", sample)
+            self.assertEqual(dec["agent"], "Codex", sample)
             self.assertEqual(dec["matched_keyword"], kw, sample)
-            self.assertTrue(dec["inbox_title"].startswith("[PC-02 | Antigravity] "), sample)
+            self.assertTrue(dec["inbox_title"].startswith("[PC-02 | Codex] "), sample)
 
         # Fallback: unmatched text -> PC-01 | Antigravity
         fb = telegram_hub.route_message("幫我整理今天下午會議紀錄")
@@ -168,19 +185,26 @@ class TestTelegramWhitelistAndRouting(unittest.TestCase):
             self.assertEqual(dec["task_text"], expected_text, sample)
             self.assertEqual(dec["inbox_title"], f"[PC-01 | Antigravity] {expected_text}", sample)
 
-        # Short prefixes for PC-02 (even if message mentions BIPV/3D)
+        # Short prefixes for PC-02 (even if message mentions BIPV/3D) -> PC-02 default Codex
         for sample, expected_text in [
             ("02 彙整今日數據", "彙整今日數據"),
             ("02: 檢查點位", "檢查點位"),
             ("02：整理 BIPV 發電紀錄", "整理 BIPV 發電紀錄"),
             ("[02] 檢討電表異常", "檢討電表異常"),
             ("@02 檢查 3D 感測資料", "檢查 3D 感測資料"),
+            ("給02 檢查空壓機警報", "檢查空壓機警報"),
         ]:
             dec = telegram_hub.route_message(sample)
             self.assertEqual(dec["device"], "PC-02", sample)
-            self.assertEqual(dec["agent"], "Antigravity", sample)
+            self.assertEqual(dec["agent"], "Codex", sample)
             self.assertEqual(dec["task_text"], expected_text, sample)
-            self.assertEqual(dec["inbox_title"], f"[PC-02 | Antigravity] {expected_text}", sample)
+            self.assertEqual(dec["inbox_title"], f"[PC-02 | Codex] {expected_text}", sample)
+
+        # Chinese machine override for PC-01
+        d_ov1 = telegram_hub.route_message("給01 用 ezdxf 調整夾具渲染圖")
+        self.assertEqual(d_ov1["device"], "PC-01")
+        self.assertEqual(d_ov1["agent"], "Antigravity")
+        self.assertEqual(d_ov1["task_text"], "用 ezdxf 調整夾具渲染圖")
 
         # Explicit agent with short/full prefixes still honored
         d1 = telegram_hub.route_message("[PC-02 | Codex] 檢查 BIPV 參數表格")
@@ -207,8 +231,8 @@ class TestTelegramWhitelistAndRouting(unittest.TestCase):
         # Full @PC02 / @PC01 compatibility
         d4 = telegram_hub.route_message("@PC02 繪製 BIPV 3D 結構圖")
         self.assertEqual(d4["device"], "PC-02")
-        self.assertEqual(d4["agent"], "Antigravity")
-        self.assertEqual(d4["inbox_title"], "[PC-02 | Antigravity] 繪製 BIPV 3D 結構圖")
+        self.assertEqual(d4["agent"], "Codex")
+        self.assertEqual(d4["inbox_title"], "[PC-02 | Codex] 繪製 BIPV 3D 結構圖")
 
         d5 = telegram_hub.route_message("@PC01 CODEX: 整理單元測試")
         self.assertEqual(d5["device"], "PC-01")
@@ -675,7 +699,7 @@ class TestTelegramNotificationsAndWorkerIntegration(unittest.TestCase):
             svc = FakeGoogleTasksService(["JARVIS_INBOX"])
             dec = telegram_hub.route_message("檢查 EMS 電表數據收集腳本")
             self.assertEqual(dec["device"], "PC-02")
-            self.assertEqual(dec["agent"], "Antigravity")
+            self.assertEqual(dec["agent"], "Codex")
             created = telegram_hub.default_enqueue_to_google_tasks(dec, "檢查 EMS 電表數據收集腳本", svc=svc)
             own = remote_worker.resolve_task_ownership(created, device_name="PC-02")
             self.assertTrue(own["owned"])
@@ -1020,6 +1044,157 @@ class TestTelegramNotificationsAndWorkerIntegration(unittest.TestCase):
             done_text = bot.sent_messages[-1]["text"]
             self.assertIn("✅ TY-JARVIS 任務完成", done_text)
             self.assertTrue(done_text.endswith("📊 Antigravity 流量：剩餘 80%（重置：18:00）"))
+
+    def test_github_sandbox_prepare_headless_runner_send_photo_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "WORKSPACE"
+            sandbox_root = Path(tmp) / "sandbox_eval"
+            ref_proj = Path(tmp) / "EMS_System_Project"
+            ref_proj.mkdir()
+            (ref_proj / "AGENTS.md").write_text("# EMS Rules\n", encoding="utf-8")
+
+            # 1) extract_github_url
+            self.assertEqual(
+                remote_worker.extract_github_url("請評估 https://github.com/acme/demo-repo.git，回報差異"),
+                "https://github.com/acme/demo-repo",
+            )
+            self.assertIsNone(remote_worker.extract_github_url("沒有任何網址的一般任務"))
+            self.assertIsNone(remote_worker.extract_github_url("https://github.com/-bad/repo"))
+
+            # 2) prepare_workspace without URL returns project_dir directly
+            same_dir = remote_worker.prepare_workspace("一般電錶檢查", ref_proj, sandbox_dir=sandbox_root)
+            self.assertEqual(Path(same_dir), ref_proj)
+
+            # 3) prepare_workspace with GitHub URL clones --depth 1 into sandbox_eval/<ts>_<repo>
+            clone_cmds = []
+
+            def fake_git_runner(cmd, **kwargs):
+                clone_cmds.append(cmd)
+                target = Path(cmd[-1])
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "README.md").write_text("demo", encoding="utf-8")
+
+                class Res:
+                    returncode = 0
+                    stdout = ""
+                    stderr = ""
+
+                return Res()
+
+            sb_dir = remote_worker.prepare_workspace(
+                "評估 https://github.com/acme/bipv-sim 結構腳本",
+                ref_proj,
+                sandbox_dir=sandbox_root,
+                runner=fake_git_runner,
+            )
+            self.assertEqual(sb_dir.parent, sandbox_root.resolve())
+            self.assertTrue(sb_dir.name.endswith("_bipv-sim"))
+            self.assertIn("--depth", clone_cmds[0])
+            self.assertIn("1", clone_cmds[0])
+
+            # 4) run_headless_agent injects ref_project_dir/AGENTS.md + CAD preview rule and captures new PNG
+            fake_codex = Path(tmp) / "codex.exe"
+            fake_codex.write_bytes(b"MZ")
+            captured_prompts = []
+
+            class FakeHeadlessPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.pid = 73737
+                    self.returncode = 0
+                    self._cwd = Path(kwargs["cwd"])
+                    self._cmd = cmd
+
+                def communicate(self, input=None, timeout=None):
+                    captured_prompts.append(input or "")
+                    # Simulate agent writing a newly rendered preview PNG in work_dir
+                    (self._cwd / "preview_render.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+                    out_idx = self._cmd.index("--output-last-message") + 1
+                    Path(self._cmd[out_idx]).write_text("評估完成並已輸出示意圖", encoding="utf-8")
+                    return ("", "")
+
+            meta = {"task_id": "t-sb-1", "token": "tok1", "title": "評估任務", "photo_paths": [], "sandbox_name": sb_dir.name}
+            with patch.dict(
+                os.environ,
+                {
+                    "JARVIS_ISOLATION_VERIFIED": "1",
+                    "JARVIS_EXEC_MODE": "workspace-write",
+                    "JARVIS_CODEX_EXE": str(fake_codex),
+                },
+            ), patch("subprocess.Popen", FakeHeadlessPopen):
+                ans = remote_worker.run_headless_agent(
+                    "codex",
+                    "檢查 3D 夾具設計",
+                    sb_dir,
+                    ref_project_dir=ref_proj,
+                    active_file=root / "active_tasks.json",
+                    task_meta=meta,
+                )
+
+            self.assertEqual(ans, "評估完成並已輸出示意圖")
+            self.assertIn(str(ref_proj / "AGENTS.md"), captured_prompts[0])
+            self.assertIn("渲染示意圖", captured_prompts[0])
+            self.assertIn("嚴禁直接改動正式專案幾何原檔", captured_prompts[0])
+            self.assertEqual(len(meta["photo_paths"]), 1)
+            self.assertTrue(meta["photo_paths"][0].endswith("preview_render.png"))
+
+            # 5) Telegram DONE notification sends photo + attaches [✅ 核准正式執行] & [🗑️ 清除評估沙盒]
+            bot = FakeTelegramClient()
+            telegram_hub.notify_task_status(
+                device_name="PC-02",
+                agent="Codex",
+                task_name="評估 bipv-sim",
+                status="DONE",
+                pct=100,
+                notes=ans,
+                client=bot,
+                task_id="t-sb-1",
+                photo_paths=meta["photo_paths"],
+                sandbox_name=sb_dir.name,
+            )
+            self.assertEqual(len(bot.sent_messages), 1)
+            btns = [b["text"] for row in bot.sent_messages[0]["reply_markup"]["inline_keyboard"] for b in row]
+            self.assertIn("✅ 核准正式執行", btns)
+            self.assertIn("🗑️ 清除評估沙盒", btns)
+            self.assertEqual(len(bot.sent_photos), 1)
+            self.assertTrue(bot.sent_photos[0]["photo_path"].endswith("preview_render.png"))
+
+            # 6) TelegramBotClient.send_photo builds valid multipart/form-data HTTP POST
+            mp_captured = {}
+
+            class FakePhotoResp(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    self.close()
+
+            def fake_photo_opener(req, timeout=None):
+                mp_captured["url"] = req.full_url
+                mp_captured["ct"] = req.get_header("Content-type")
+                mp_captured["body"] = req.data
+                return FakePhotoResp(json.dumps({"ok": True, "result": {"message_id": 888}}).encode("utf-8"))
+
+            real_client = telegram_hub.TelegramBotClient(
+                token="111222333:TEST_PHOTO_TOKEN_1234567890",
+                chat_id=ALLOWED_CHAT,
+                opener=fake_photo_opener,
+            )
+            photo_res = real_client.send_photo(meta["photo_paths"][0], caption="示意圖預覽")
+            self.assertEqual(photo_res["message_id"], 888)
+            self.assertTrue(mp_captured["url"].endswith("/sendPhoto"))
+            self.assertIn("multipart/form-data", mp_captured["ct"])
+            self.assertIn(b"preview_render.png", mp_captured["body"])
+
+            # 7) CLEAN_SANDBOX removes the target sandbox safely
+            with patch.object(remote_worker, "get_sandbox_eval_dir", return_value=sandbox_root.resolve()):
+                summary = remote_worker.execute_cmd_action(
+                    {"target": "PC-02", "action": "CLEAN_SANDBOX", "arg": sb_dir.name, "tail": "", "payload": sb_dir.name},
+                    task={"id": "cmd-clean-1"},
+                    device_name="PC-02",
+                    root=root,
+                )
+            self.assertIn("已清除 1 個評估沙盒", summary)
+            self.assertFalse(sb_dir.exists())
 
 
 if __name__ == "__main__":
