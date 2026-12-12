@@ -651,6 +651,7 @@ def run_headless_agent(
     verifier=False,
     active_file=None,
     task_meta=None,
+    work_root=None,
 ):
     if not isinstance(prompt, str) or not prompt.strip():
         raise Review("empty backend prompt")
@@ -686,8 +687,10 @@ def run_headless_agent(
         guidance_blocks.append(
             "【3D/CAD 視覺預覽與原檔保護】若涉及 3D/CAD/幾何變更，必須先輸出 .png 或 .jpg 渲染示意圖存於目前工作目錄，嚴禁直接改動正式專案幾何原檔。"
         )
-    work_root = run_cwd.parent.parent if run_cwd.parent.name == "jobs" else WORK
-    effective_intent = prompt if verifier else inject_workspace_constraints(prompt, root=work_root)
+    resolved_work_root = Path(work_root) if work_root is not None else (
+        run_cwd.parent.parent if run_cwd.parent.name == "jobs" else WORK
+    )
+    effective_intent = prompt if verifier else inject_workspace_constraints(prompt, root=resolved_work_root)
     guidance_blocks.append(effective_intent)
     full_prompt = "\n".join(guidance_blocks)
 
@@ -783,6 +786,10 @@ def local_reply(which, intent, p, mode=None, verifier=False, active_file=None, t
     if not verifier and isinstance(meta, dict) and run_cwd is not None and run_cwd != base_dir:
         meta["sandbox_name"] = Path(run_cwd).name
         meta["sandbox_dir"] = str(run_cwd)
+    derived_work_root = p.parent.parent if p.parent.name == "jobs" else WORK
+    derived_active_file = active_file if active_file is not None else (
+        p.parent.parent / "active_tasks.json" if p.parent.name == "jobs" else None
+    )
     out = run_headless_agent(
         engine=which,
         prompt=intent,
@@ -790,8 +797,9 @@ def local_reply(which, intent, p, mode=None, verifier=False, active_file=None, t
         ref_project_dir=project_dir,
         mode=mode,
         verifier=verifier,
-        active_file=active_file,
+        active_file=derived_active_file,
         task_meta=meta,
+        work_root=derived_work_root,
     )
     job_manifest(p)
     return out
