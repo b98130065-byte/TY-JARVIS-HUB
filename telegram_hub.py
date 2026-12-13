@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 import uuid
 
+import jarvis_brain
 import status_reporter
 
 
@@ -466,6 +467,30 @@ def build_wait_keyboard(device_name="PC-01"):
                 {"text": "✅ 核准放行", "callback_data": f"approve:{dev}"},
                 {"text": "🔍 查詢進度", "callback_data": "status:refresh"},
                 {"text": f"🛑 停止 {dev} 任務", "callback_data": f"stop:{dev}"},
+            ]
+        ]
+    }
+
+
+def is_explicit_direct_dispatch(text):
+    normalized = unicodedata.normalize("NFKC", str(text or "")).strip()
+    if not normalized:
+        return False
+    return bool(
+        BRACKET_DEVICE_AGENT_RE.match(normalized)
+        or BRACKET_DEVICE_ONLY_RE.match(normalized)
+        or BRACKET_CODEXHOST_RE.match(normalized)
+        or AGENT_PREFIX_RE.match(normalized)
+    )
+
+
+def build_confirm_dispatch_keyboard(confirm_id):
+    cid = str(confirm_id or "").strip()
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "✅ 確認派工", "callback_data": f"confirm_dispatch:{cid}"},
+                {"text": "❌ 取消", "callback_data": f"cancel_dispatch:{cid}"},
             ]
         ]
     }
@@ -964,6 +989,7 @@ def default_collect_status_snapshot(svc=None, work_root=None, rules_path=None):
     devices = [normalize_device(d, rules) for d in (rules.get("devices") or ["PC-01", "PC-02"])]
     heartbeats = {}
     quotas = {}
+    digests = {}
     running = {d: [] for d in devices}
 
     # 1) Read dual-PC status board from Google Tasks JARVIS_STATUS
@@ -989,6 +1015,17 @@ def default_collect_status_snapshot(svc=None, work_root=None, rules_path=None):
                 q_info = status_reporter.parse_quota_info_from_notes(item.get("notes"))
                 if q_info:
                     quotas[dev] = q_info
+                if dev not in devices:
+                    devices.append(dev)
+                    running.setdefault(dev, [])
+                continue
+            m_dg = re.match(r"^\[DIGEST\s*\|\s*([^\]]+?)\]\s*(.+)$", title, re.IGNORECASE)
+            if m_dg:
+                dev = normalize_device(m_dg.group(1), rules)
+                digests[dev] = {
+                    "title": m_dg.group(2).strip(),
+                    "notes": status_reporter.clean(item.get("notes") or ""),
+                }
                 if dev not in devices:
                     devices.append(dev)
                     running.setdefault(dev, [])
@@ -1036,6 +1073,7 @@ def default_collect_status_snapshot(svc=None, work_root=None, rules_path=None):
         "devices": devices,
         "heartbeats": heartbeats,
         "quotas": quotas,
+        "digests": digests,
         "running": running,
         "checked_at": dt.datetime.now().strftime("%H:%M:%S"),
     }
@@ -1105,6 +1143,9 @@ class TelegramCommandHub:
         enqueue_task_fn=None,
         status_provider_fn=None,
         control_action_fn=None,
+        brain_fn=None,
+        work_root=None,
+        enable_brain=None,
         poll_timeout=25,
     ):
         self.client = client or TelegramBotClient()
@@ -1112,19 +1153,68 @@ class TelegramCommandHub:
         self.allowed_user_id = get_allowed_user_id(allowed_user_id)
         self.device_name = status_reporter.get_device_name(device_name)
         self.rules_path = rules_path
+        self.work_root = Path(work_root) if work_root is not None else (ROOT / "WORKSPACE")
         self.enqueue_task_fn = enqueue_task_fn or default_enqueue_to_google_tasks
         self.status_provider_fn = status_provider_fn or (
-            lambda: default_collect_status_snapshot(rules_path=self.rules_path)
+            lambda: default_collect_status_snapshot(work_root=self.work_root, rules_path=self.rules_path)
         )
         self.control_action_fn = control_action_fn or (
             lambda action, target, detail: default_execute_control_action(
-                action, target, detail, device_name=self.device_name
+                action, target, detail, device_name=self.device_name, work_root=self.work_root
             )
         )
+        self.brain_fn = brain_fn
+        self._enable_brain = enable_brain
+        self.brain_memory = jarvis_brain.BrainMemory(work_root=self.work_root)
         self.poll_timeout = int(poll_timeout)
         self._stop_event = threading.Event()
         self._thread = None
         self._offset = None
+
+    def _should_use_brain(self):
+        if self._enable_brain is False:
+            return False
+        if self.brain_fn is not None:
+            return True
+        return jarvis_brain.is_brain_configured()
+
+    def _build_decision_from_brain(self, brain_res, raw_text):
+        rules = load_routing_rules(self.rules_path)
+        task_text = (brain_res.get("task_text") or "").strip() or raw_text
+        base = route_message(task_text, rules=rules)
+        dev = normalize_device(brain_res.get("device"), rules) if brain_res.get("device") else base["device"]
+        if brain_res.get("agent"):
+            ag = normalize_agent(brain_res["agent"], rules)
+        elif dev != base["device"]:
+            dev_proj = (rules.get("device_projects") or {}).get(dev) or {}
+            ag = normalize_agent(dev_proj.get("default_engine") or base["agent"], rules)
+        else:
+            ag = base["agent"]
+        return {
+            "device": dev,
+            "agent": ag,
+            "task_text": task_text,
+            "matched_rule": "jarvis_brain",
+            "matched_keyword": base.get("matched_keyword"),
+            "inbox_title": f"[{dev} | {ag}] {task_text}".strip(),
+        }
+
+    def _dispatch_decision(self, decision, raw_text, ctx):
+        queued = self.enqueue_task_fn(decision, raw_text, ctx)
+        task_id = queued.get("id") if isinstance(queued, dict) else None
+        card = build_dispatch_confirmation_card(decision, task_id=task_id)
+        self.client.send_message(
+            card,
+            chat_id=self.allowed_chat_id,
+            reply_markup=build_status_keyboard(include_pc02=True),
+        )
+        return {
+            "handled": True,
+            "action": "dispatch",
+            "decision": decision,
+            "task_id": task_id,
+            "card": card,
+        }
 
     def _parse_control_args(self, arg_text, default_target="PC-01"):
         rules = load_routing_rules(self.rules_path)
@@ -1177,6 +1267,29 @@ class TelegramCommandHub:
             if cb_id:
                 self.client.answer_callback_query(cb_id, text=f"已核准放行 {target}")
             return self._handle_approve(target, "Telegram 按鈕一鍵核准放行")
+        if data.startswith("confirm_dispatch:"):
+            cid = data.split(":", 1)[1].strip()
+            record = self.brain_memory.pop_pending_confirm(cid)
+            if not record:
+                if cb_id:
+                    self.client.answer_callback_query(cb_id, text="此確認已過期或已處理")
+                return {"handled": True, "action": "confirm_expired", "confirm_id": cid}
+            if cb_id:
+                self.client.answer_callback_query(cb_id, text="已確認，正在派發任務...")
+            res = self._dispatch_decision(record["decision"], record.get("raw_text", ""), ctx)
+            self.brain_memory.append_turn(
+                "assistant",
+                f"已依確認派發給 {record['decision']['device']} | {record['decision']['agent']}：{record['decision']['task_text']}",
+                action="DISPATCH",
+            )
+            return res
+        if data.startswith("cancel_dispatch:"):
+            cid = data.split(":", 1)[1].strip()
+            self.brain_memory.pop_pending_confirm(cid)
+            if cb_id:
+                self.client.answer_callback_query(cb_id, text="已取消派工")
+            self.client.send_message("❎ 已取消該筆待確認派工。", chat_id=self.allowed_chat_id)
+            return {"handled": True, "action": "cancel_dispatch", "confirm_id": cid}
         if data.startswith("clean_sandbox:"):
             parts = data.split(":", 2)
             target = normalize_device(parts[1] if len(parts) > 1 and parts[1] else "PC-01")
@@ -1208,14 +1321,23 @@ class TelegramCommandHub:
             if cmd == "approve":
                 target, detail = self._parse_control_args(arg, default_target=self.device_name)
                 return self._handle_approve(target, detail)
+            if cmd in {"clear", "reset"}:
+                self.brain_memory.clear()
+                self.client.send_message(
+                    "🧹 已清除總管短期對話記憶。",
+                    chat_id=self.allowed_chat_id,
+                )
+                return {"handled": True, "action": "clear"}
             if cmd in {"help", "start"}:
                 help_text = (
-                    "🤖 TY-JARVIS 指揮部指令說明\n"
-                    "• 直接輸入自然口語任務：自動依 routing_rules.json 分流派工\n"
-                    "• 明確指定主機/代理：01 任務 / 02: 任務 / [01] / [02] / @01 / @02 / [PC-02 | Codex]\n"
+                    "🤖 TY-JARVIS 總管指揮部指令說明\n"
+                    "• 自然提問（如「01剛剛執行的任務回報」「02現在在跑什麼」）：總管直接查帳本回覆，不誤派工\n"
+                    "• 明確工作需求：總管自動分流至 PC-01（建模）或 PC-02（EMS）執行\n"
+                    "• 零延遲直派前綴：[PC-01 | Antigravity] / [02] / CODEX: / ANTIGRAVITY:\n"
                     "• /status：查看 PC-01 / PC-02 心跳與執行中任務卡片\n"
                     "• /stop [PC-01|PC-02|ALL]：停止指定主機執行中任務\n"
-                    "• /approve [PC-01|PC-02|ALL] [備註]：核准放行待確認任務"
+                    "• /approve [PC-01|PC-02|ALL] [備註]：核准放行待確認任務\n"
+                    "• /clear：清除總管短期對話記憶"
                 )
                 self.client.send_message(
                     help_text,
@@ -1225,23 +1347,104 @@ class TelegramCommandHub:
                 return {"handled": True, "action": "help"}
             return {"handled": False, "reason": "unknown_command", "cmd": cmd}
 
-        # Natural language task dispatch (including OK Google voice-to-text)
+        # Master Brain orchestration for natural language (queries, chat, smart dispatch, or confirmation)
+        if not is_explicit_direct_dispatch(text) and self._should_use_brain():
+            try:
+                snapshot = self.status_provider_fn()
+            except Exception:
+                snapshot = {}
+            try:
+                local_digest = status_reporter.collect_local_digest(
+                    device_name=self.device_name,
+                    work_root=self.work_root,
+                    max_jobs=6,
+                    max_conversations=5,
+                )
+            except Exception:
+                local_digest = None
+
+            if self.brain_fn is not None:
+                brain_res = self.brain_fn(
+                    text,
+                    status_snapshot=snapshot,
+                    local_digest=local_digest,
+                    memory=self.brain_memory,
+                    local_device=self.device_name,
+                )
+            else:
+                brain_res = jarvis_brain.decide_action(
+                    text,
+                    status_snapshot=snapshot,
+                    local_digest=local_digest,
+                    memory=self.brain_memory,
+                    local_device=self.device_name,
+                )
+
+            if isinstance(brain_res, dict) and brain_res.get("action"):
+                b_action = str(brain_res["action"]).upper()
+                b_reply = str(brain_res.get("reply") or "").strip()
+                if b_action in {"QUERY", "CHAT"}:
+                    self.client.send_message(
+                        b_reply,
+                        chat_id=self.allowed_chat_id,
+                        reply_markup=build_status_keyboard(include_pc02=True) if b_action == "QUERY" else None,
+                    )
+                    self.brain_memory.append_turn("user", text, action=b_action)
+                    self.brain_memory.append_turn("assistant", b_reply, action=b_action)
+                    return {"handled": True, "action": b_action.lower(), "reply": b_reply}
+                if b_action == "CONTROL" and brain_res.get("control_action"):
+                    rules = load_routing_rules(self.rules_path)
+                    target = normalize_device(brain_res.get("device") or self.device_name, rules)
+                    ctrl_act = str(brain_res["control_action"]).upper()
+                    ctrl_detail = str(brain_res.get("control_detail") or "").strip()
+                    self.brain_memory.append_turn("user", text, action="CONTROL")
+                    if ctrl_act == "STOP":
+                        res = self._handle_stop(target, ctrl_detail)
+                    elif ctrl_act == "APPROVE":
+                        res = self._handle_approve(target, ctrl_detail)
+                    else:
+                        summary = self.control_action_fn(ctrl_act, target, ctrl_detail)
+                        msg = f"⚙️ 控制指令已送出（{target} | {ctrl_act}）\n{summary}"
+                        self.client.send_message(msg, chat_id=self.allowed_chat_id)
+                        res = {"handled": True, "action": ctrl_act.lower(), "target": target, "summary": summary}
+                    self.brain_memory.append_turn("assistant", res.get("summary", ctrl_act), action="CONTROL")
+                    return res
+                if b_action == "CONFIRM_DISPATCH":
+                    decision = self._build_decision_from_brain(brain_res, text)
+                    cid = self.brain_memory.save_pending_confirm(decision, text)
+                    confirm_msg = (
+                        f"{b_reply or '請問要派發這筆任務嗎？'}\n\n"
+                        f"• 建議主機：{decision['device']}\n"
+                        f"• 執行代理：{decision['agent']}\n"
+                        f"• 任務內容：{decision['task_text'][:300]}"
+                    )
+                    self.client.send_message(
+                        confirm_msg,
+                        chat_id=self.allowed_chat_id,
+                        reply_markup=build_confirm_dispatch_keyboard(cid),
+                    )
+                    self.brain_memory.append_turn("user", text, action="CONFIRM_DISPATCH")
+                    self.brain_memory.append_turn("assistant", confirm_msg, action="CONFIRM_DISPATCH")
+                    return {
+                        "handled": True,
+                        "action": "confirm_dispatch",
+                        "confirm_id": cid,
+                        "decision": decision,
+                    }
+                if b_action == "DISPATCH":
+                    decision = self._build_decision_from_brain(brain_res, text)
+                    res = self._dispatch_decision(decision, text, ctx)
+                    self.brain_memory.append_turn("user", text, action="DISPATCH")
+                    self.brain_memory.append_turn(
+                        "assistant",
+                        f"已派發給 {decision['device']} | {decision['agent']}：{decision['task_text']}",
+                        action="DISPATCH",
+                    )
+                    return res
+
+        # Direct task dispatch (explicit prefixes, or fallback when brain is disabled/unconfigured)
         decision = route_message(text, rules_path=self.rules_path)
-        queued = self.enqueue_task_fn(decision, text, ctx)
-        task_id = queued.get("id") if isinstance(queued, dict) else None
-        card = build_dispatch_confirmation_card(decision, task_id=task_id)
-        self.client.send_message(
-            card,
-            chat_id=self.allowed_chat_id,
-            reply_markup=build_status_keyboard(include_pc02=True),
-        )
-        return {
-            "handled": True,
-            "action": "dispatch",
-            "decision": decision,
-            "task_id": task_id,
-            "card": card,
-        }
+        return self._dispatch_decision(decision, text, ctx)
 
     def handle_update(self, update):
         if not is_authorized_update(

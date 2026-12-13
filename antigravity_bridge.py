@@ -295,6 +295,54 @@ def is_antigravity_bridge_available(bridge_file=None, work_root=None, opener=Non
     return bool(info["enabled"] and info["reachable"])
 
 
+def list_recent_conversations(
+    limit=5,
+    bridge_file=None,
+    work_root=None,
+    opener=None,
+    allow_ambient_env=False,
+):
+    if not is_bridge_enabled():
+        return []
+    cfg = load_session_config(
+        bridge_file=bridge_file,
+        work_root=work_root,
+        allow_ambient_env=allow_ambient_env,
+    )
+    if not cfg["ls_address"] or not cfg["csrf_token"]:
+        return []
+    try:
+        data = _call_conversation_service(
+            "ListConversations",
+            {"pageSize": max(1, min(20, int(limit))), "includeArchived": False},
+            ls_address=cfg["ls_address"],
+            csrf_token=cfg["csrf_token"],
+            timeout=DEFAULT_PROBE_TIMEOUT_SEC,
+            opener=opener,
+        )
+    except (AntigravityBridgeUnavailable, AntigravityBridgeError):
+        return []
+    items = []
+    for conv in data.get("conversations") or []:
+        if not isinstance(conv, dict):
+            continue
+        cid = str(conv.get("id") or "").strip()
+        meta = conv.get("metadata") or {}
+        ann = conv.get("annotations") or {}
+        st = conv.get("state") or {}
+        raw_title = str(ann.get("title") or st.get("summary") or "").strip()
+        clean_title = _redact_text(raw_title, cfg["csrf_token"]).replace("\r", " ").replace("\n", " ").strip()[:80]
+        items.append({
+            "id": cid,
+            "short_id": cid[:8],
+            "title": clean_title or "(未命名對話)",
+            "project_id": str(meta.get("projectId") or "").strip(),
+            "run_state": str(st.get("runState") or "").strip(),
+            "update_time": str(st.get("updateTime") or "").strip(),
+        })
+    return items[: max(1, int(limit))]
+
+
 def _is_safe_regular_file(path):
     try:
         st = path.lstat()

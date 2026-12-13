@@ -612,6 +612,190 @@ def send_heartbeat(
     return svc.tasks().insert(tasklist=target_list_id, body=body).execute(num_retries=0)
 
 
+def format_digest_title(device_name, now=None):
+    dev = get_device_name(device_name)
+    ts = dt.datetime.now() if now is None else now
+    return f"[DIGEST | {dev}] 📋 近況摘要 ({ts.strftime('%H:%M')})"
+
+
+def _read_recent_sqlite_jobs(work_root=None, limit=5):
+    db_path = (WORK if work_root is None else Path(work_root)) / "worker.sqlite3"
+    if not db_path.is_file():
+        return []
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)
+        rows = conn.execute(
+            "SELECT stamp, state, engine, result, failure, token FROM jobs ORDER BY stamp DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+        items = []
+        for stamp, state, engine, result, failure, token in rows:
+            raw_text = (result or "") if state in {"DONE", "READY_ACK"} else (failure or result or "")
+            summary = clean(raw_text).replace("\r", " ").replace("\n", " ").strip()
+            summary = re.sub(r"\s+", " ", summary)[:140]
+            items.append({
+                "stamp": str(stamp or "")[:19],
+                "state": str(state or "").upper(),
+                "engine": str(engine or "WORKER").upper(),
+                "token": str(token or "")[:8],
+                "summary": summary or "(無摘要)",
+            })
+        return items
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _read_active_tasks_brief(work_root=None):
+    active_file = (WORK if work_root is None else Path(work_root)) / "active_tasks.json"
+    if not active_file.is_file():
+        return []
+    try:
+        data = json.loads(active_file.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return []
+    out = []
+    for entry in (data.get("tasks") or []) if isinstance(data, dict) else []:
+        if not isinstance(entry, dict):
+            continue
+        label = clean(entry.get("title") or entry.get("intent") or "執行中任務")
+        label = re.sub(r"\s+", " ", label.replace("\r", " ").replace("\n", " ")).strip()[:80]
+        out.append({
+            "agent": str(entry.get("agent") or "AGENT").upper(),
+            "title": label,
+            "started_at": str(entry.get("started_at") or "")[:19],
+            "pid": int(entry.get("pid") or 0),
+            "thread_id": str(entry.get("thread_id") or "")[:12],
+        })
+    return out
+
+
+def collect_local_digest(
+    device_name=None,
+    work_root=None,
+    max_jobs=5,
+    max_conversations=4,
+    include_antigravity=True,
+    now=None,
+):
+    dev = get_device_name(device_name)
+    ts = dt.datetime.now() if now is None else now
+    quota = ""
+    try:
+        quota = get_antigravity_quota(work_root=work_root, device_name=dev, now=ts)
+    except Exception:
+        quota = ""
+    active = _read_active_tasks_brief(work_root=work_root)
+    recent_jobs = _read_recent_sqlite_jobs(work_root=work_root, limit=max_jobs)
+    conversations = []
+    if include_antigravity:
+        try:
+            import antigravity_bridge
+
+            conversations = antigravity_bridge.list_recent_conversations(
+                limit=max_conversations,
+                work_root=work_root,
+            )
+        except Exception:
+            conversations = []
+    return {
+        "device": dev,
+        "updated_at": ts.isoformat(timespec="seconds"),
+        "quota": quota,
+        "active": active,
+        "recent_jobs": recent_jobs,
+        "conversations": conversations,
+    }
+
+
+def format_digest_notes(digest):
+    if not isinstance(digest, dict):
+        return ""
+    lines = [
+        f"device: {clean(digest.get('device') or get_device_name())}",
+        f"updated_at: {clean(digest.get('updated_at') or '')}",
+    ]
+    if digest.get("quota"):
+        lines.append(f"quota: {clean(digest['quota'])}")
+
+    lines.append("[執行中]")
+    active = digest.get("active") or []
+    if not active:
+        lines.append("- 無（待命中）")
+    else:
+        for item in active[:5]:
+            tag = f"PID:{item['pid']}" if item.get("pid") else (f"ID:{item['thread_id']}" if item.get("thread_id") else "LIVE")
+            lines.append(f"- [{item.get('agent', 'AGENT')}] {item.get('title', '')} ({tag})")
+
+    lines.append("[近期任務]")
+    jobs = digest.get("recent_jobs") or []
+    if not jobs:
+        lines.append("- 尚無歷史任務紀錄")
+    else:
+        for job in jobs[:5]:
+            lines.append(
+                f"- {job.get('stamp', '')} | {job.get('state', '')} | {job.get('engine', '')} | {job.get('summary', '')}"
+            )
+
+    convs = digest.get("conversations") or []
+    if convs:
+        lines.append("[Antigravity 對話]")
+        for c in convs[:4]:
+            st = str(c.get("run_state") or "").replace("RUN_STATE_", "") or "IDLE"
+            lines.append(f"- [{st}] {c.get('title', '')} ({c.get('short_id', '')})")
+
+    return sanitize_notes("\n".join(lines)) or ""
+
+
+def publish_device_digest(
+    svc,
+    list_id=None,
+    device_name=None,
+    list_name=None,
+    work_root=None,
+    now=None,
+    digest=None,
+    include_antigravity=True,
+):
+    dev = get_device_name(device_name)
+    target_list_id = list_id or ensure_status_list(svc, list_name=list_name, create_if_missing=True)
+    prefix = f"[DIGEST | {dev}]"
+    title = format_digest_title(dev, now=now)
+    data = digest if digest is not None else collect_local_digest(
+        device_name=dev,
+        work_root=work_root,
+        include_antigravity=include_antigravity,
+        now=now,
+    )
+    body = {
+        "title": title,
+        "status": "needsAction",
+        "notes": format_digest_notes(data),
+    }
+
+    existing = None
+    for item in pages(
+        svc.tasks().list,
+        tasklist=target_list_id,
+        showCompleted=False,
+        showDeleted=False,
+        showHidden=False,
+        maxResults=100,
+    ):
+        if (item.get("title") or "").startswith(prefix):
+            existing = item
+            break
+
+    if existing and existing.get("id"):
+        return svc.tasks().patch(
+            tasklist=target_list_id, task=existing["id"], body=body
+        ).execute(num_retries=0)
+    return svc.tasks().insert(tasklist=target_list_id, body=body).execute(num_retries=0)
+
+
 def _maybe_notify_telegram(
     device_name,
     agent,

@@ -2069,9 +2069,19 @@ def main():
         try:
             while True:
                 try:
-                    bg.reap()
+                    reaped_count = bg.reap()
+                    if reaped_count > 0:
+                        try:
+                            status_list_id = status_list_id or status_reporter.ensure_status_list(
+                                svc, list_name=status_list_name, create_if_missing=True
+                            )
+                            status_reporter.publish_device_digest(
+                                svc, list_id=status_list_id, device_name=device_name
+                            )
+                        except Exception:
+                            pass
                     try:
-                        status_list_id, last_heartbeat_ts, _ = maybe_send_heartbeat(
+                        status_list_id, last_heartbeat_ts, hb_sent = maybe_send_heartbeat(
                             svc,
                             status_list_id,
                             last_heartbeat_ts,
@@ -2079,6 +2089,10 @@ def main():
                             device_name=device_name,
                             status_list_name=status_list_name,
                         )
+                        if hb_sent:
+                            status_reporter.publish_device_digest(
+                                svc, list_id=status_list_id, device_name=device_name
+                            )
                     except Exception as hb_exc:
                         hb_code = getattr(getattr(hb_exc, "resp", None), "status", None)
                         if hb_code in (401, 403):
