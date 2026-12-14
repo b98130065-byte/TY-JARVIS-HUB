@@ -108,9 +108,10 @@ class TestDigestLedgerAndJarvisBrain(unittest.TestCase):
                 self.assertTrue(digest["git"]["dirty"])
                 formatted = status_reporter.format_digest_notes(digest)
                 self.assertIn("[Git 版本]", formatted)
-                self.assertIn("f834869 | 2026-12-14 00:02:10 +0800", formatted)
+                self.assertIn("f834869 | 2026-12-14 00:02", formatted)
                 self.assertIn("[工作區有未提交變更]", formatted)
-                self.assertIn("@ 2026-12-13 15:11:00", formatted)
+                expected_conv_ts = status_reporter.format_local_timestamp("2026-12-13T15:11:00Z")
+                self.assertIn(f"@ {expected_conv_ts}", formatted)
 
                 # Publish twice -> second call patches in place rather than duplicating
                 status_reporter.publish_device_digest(
@@ -325,6 +326,55 @@ class TestDigestLedgerAndJarvisBrain(unittest.TestCase):
             r6 = hub.handle_update(_make_msg_update(107, "/clear"))
             self.assertEqual(r6["action"], "clear")
             self.assertEqual(hub.brain_memory.get_recent_turns(), [])
+
+
+    def test_local_timestamp_conversion_and_compact_dual_pc_fallback(self):
+        tw_tz = dt.timezone(dt.timedelta(hours=8))
+        self.assertEqual(
+            status_reporter.format_local_timestamp("2026-12-14T01:47:24.356451400Z", tz=tw_tz),
+            "2026-12-14 09:47",
+        )
+        self.assertEqual(
+            status_reporter.format_local_timestamp("2026-12-12T11:11:09+00:00", tz=tw_tz),
+            "2026-12-12 19:11",
+        )
+        self.assertEqual(
+            status_reporter.format_local_timestamp("2026-12-14 08:59:37 +0800", tz=tw_tz),
+            "2026-12-14 08:59",
+        )
+
+        remote_notes = (
+            "device: PC-02\n"
+            "updated_at: 2026-12-14T09:49:08\n"
+            "quota: 今日已派發 0 次｜待命中\n"
+            "[Git 版本]\n"
+            "- ea708de | 2026-12-14 08:59:37 +0800 | feat: include Git HEAD info and conversation timestamps\n"
+            "[執行中]\n"
+            "- 無（待命中）\n"
+            "[近期任務]\n"
+            "- 2026-12-11T08:18:06+00:00 | DONE | CODEX | " + ("很長的舊任務說明文字" * 20) + "\n"
+            "[Antigravity 對話]\n"
+            "- [IDLE] DIAEnergieDCS 資料夾與專案需求分析 (a104b762) @ 2026-12-14T01:47:24Z\n"
+        )
+        reply = jarvis_brain._format_deterministic_query_reply(
+            "01 跟 02 目前最新狀態",
+            status_snapshot={
+                "heartbeats": {"PC-01": "🟢 ONLINE (14:55)", "PC-02": "🟢 ONLINE (14:54)"},
+                "digests": {"PC-02": {"title": "📋 近況摘要 (14:54)", "notes": remote_notes}},
+                "running": {"PC-01": [], "PC-02": []},
+            },
+            local_digest={
+                "device": "PC-01",
+                "git": {"rev": "ea708de", "committed_at": "2026-12-14 08:59", "subject": "feat: digest", "dirty": False},
+                "recent_jobs": [],
+                "conversations": [],
+            },
+            local_device="PC-01",
+        )
+        self.assertNotIn("device: PC-02", reply)
+        self.assertIn("• 版本：ea708de", reply)
+        self.assertIn("DIAEnergieDCS", reply)
+        self.assertLess(len(reply), 900)
 
 
 if __name__ == "__main__":

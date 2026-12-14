@@ -612,6 +612,34 @@ def send_heartbeat(
     return svc.tasks().insert(tasklist=target_list_id, body=body).execute(num_retries=0)
 
 
+def format_local_timestamp(raw_ts, tz=None):
+    text = str(raw_ts or "").strip()
+    if not text:
+        return ""
+    norm = text
+    # Support git `%ci` format ("YYYY-MM-DD HH:MM:SS +0800") -> "YYYY-MM-DDTHH:MM:SS+08:00"
+    m_git = re.match(
+        r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?\s*([+-])(\d{2}):?(\d{2})$",
+        norm,
+    )
+    if m_git:
+        frac = f".{m_git.group(3)[:6]}" if m_git.group(3) else ""
+        norm = f"{m_git.group(1)}T{m_git.group(2)}{frac}{m_git.group(4)}{m_git.group(5)}:{m_git.group(6)}"
+    else:
+        # Truncate nanosecond fractional seconds (e.g. .356451400Z) to microseconds for fromisoformat
+        norm = re.sub(r"\.(\d{6})\d+", r".\1", norm)
+        if norm.endswith(("Z", "z")):
+            norm = norm[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(norm)
+        if parsed.tzinfo is not None:
+            target_tz = tz if tz is not None else dt.datetime.now().astimezone().tzinfo
+            parsed = parsed.astimezone(target_tz)
+        return parsed.strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return text[:16].replace("T", " ")
+
+
 def format_digest_title(device_name, now=None):
     dev = get_device_name(device_name)
     ts = dt.datetime.now() if now is None else now
@@ -633,9 +661,11 @@ def _read_recent_sqlite_jobs(work_root=None, limit=5):
         for stamp, state, engine, result, failure, token in rows:
             raw_text = (result or "") if state in {"DONE", "READY_ACK"} else (failure or result or "")
             summary = clean(raw_text).replace("\r", " ").replace("\n", " ").strip()
-            summary = re.sub(r"\s+", " ", summary)[:140]
+            summary = re.sub(r"\s+", " ", summary)
+            if len(summary) > 65:
+                summary = summary[:64] + "…"
             items.append({
-                "stamp": str(stamp or "")[:19],
+                "stamp": format_local_timestamp(stamp),
                 "state": str(state or "").upper(),
                 "engine": str(engine or "WORKER").upper(),
                 "token": str(token or "")[:8],
@@ -725,8 +755,8 @@ def _read_git_head_info(repo_root=None, runner=None):
             dirty = False
         return {
             "rev": clean(parts[0]).strip()[:12],
-            "committed_at": clean(parts[1]).strip()[:25],
-            "subject": clean(parts[2]).replace("\r", " ").replace("\n", " ").strip()[:100],
+            "committed_at": format_local_timestamp(clean(parts[1]).strip()),
+            "subject": clean(parts[2]).replace("\r", " ").replace("\n", " ").strip()[:72],
             "dirty": dirty,
         }
     except Exception:
@@ -808,9 +838,12 @@ def format_digest_notes(digest):
     if not jobs:
         lines.append("- 尚無歷史任務紀錄")
     else:
-        for job in jobs[:5]:
+        for job in jobs[:4]:
+            summary = str(job.get("summary") or "")
+            if len(summary) > 65:
+                summary = summary[:64] + "…"
             lines.append(
-                f"- {job.get('stamp', '')} | {job.get('state', '')} | {job.get('engine', '')} | {job.get('summary', '')}"
+                f"- {job.get('stamp', '')} | {job.get('state', '')} | {job.get('engine', '')} | {summary}"
             )
 
     convs = digest.get("conversations") or []
@@ -818,7 +851,7 @@ def format_digest_notes(digest):
         lines.append("[Antigravity 對話]")
         for c in convs[:4]:
             st = str(c.get("run_state") or "").replace("RUN_STATE_", "") or "IDLE"
-            ut = str(c.get("update_time") or "")[:19].replace("T", " ")
+            ut = format_local_timestamp(c.get("update_time"))
             ut_part = f" @ {ut}" if ut else ""
             lines.append(f"- [{st}] {c.get('title', '')} ({c.get('short_id', '')}){ut_part}")
 

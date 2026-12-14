@@ -56,8 +56,9 @@ BRAIN_SYSTEM_PROMPT = (
     "1. action='QUERY'：使用者在詢問狀態、進度、同步時間、專案版本、剛剛或最近執行的任務結果、有哪些對話或任務在跑。\n"
     "   → 務必同時整合帳本中的三種來源回答（不可只看單一區塊而漏報）：\n"
     "     (a) `[Git 版本]`：該機目前同步到的 commit 版本號、提交時間、摘要及是否有未提交變更。\n"
-    "     (b) `[Antigravity 對話]`：本機進行中與近期手動/自動對話標題與更新時間。\n"
+    "     (b) `[Antigravity 對話]`：本機進行中與近期手動/自動對話標題與本機更新時間。\n"
     "     (c) `[執行中]` 與 `[近期任務]`：經由 TY-JARVIS 派工執行的任務紀錄。\n"
+    "   → 回覆請為手機閱讀精簡排版（約 6～12 行條列重點，每筆任務精簡為 1 行摘要，勿整段照抄舊錯誤全文）。\n"
     "   → 嚴禁編造帳本上沒有的資料；若某台機器尚無同步摘要請明確說明。\n"
     "2. action='CHAT'：一般討論、構想評估、追問剛才的回覆細節，或尚未需要電腦動工。\n"
     "   → 直接在 reply 中清楚回覆。\n"
@@ -295,7 +296,7 @@ def _call_gemini_brain(payload_text, model):
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
         raise RuntimeError("GEMINI_API_KEY not configured")
-    with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=25000)) as client:
+    with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=30000)) as client:
         resp = client.models.generate_content(
             model=model,
             contents=payload_text,
@@ -303,7 +304,7 @@ def _call_gemini_brain(payload_text, model):
                 system_instruction=BRAIN_SYSTEM_PROMPT,
                 response_mime_type="application/json",
                 response_schema=BRAIN_RESPONSE_SCHEMA,
-                max_output_tokens=900,
+                max_output_tokens=1800,
                 temperature=0.2,
             ),
         )
@@ -320,15 +321,70 @@ def _call_openai_brain(payload_text, model):
         BRAIN_SYSTEM_PROMPT
         + "\n務必只回傳單一合法 JSON 物件，欄位包含 action, reply, device, agent, task_text, control_action, control_detail。"
     )
-    with OpenAI(api_key=key, timeout=25, max_retries=0) as client:
+    with OpenAI(api_key=key, timeout=30, max_retries=0) as client:
         resp = client.responses.create(
             model=model,
             instructions=instructions,
             input=payload_text,
             store=False,
-            max_output_tokens=900,
+            max_output_tokens=1800,
         )
     return resp.output_text or ""
+
+
+def _trim_one_line(text, limit=50):
+    s = re.sub(r"\s+", " ", status_reporter.clean(str(text or "")).replace("\r", " ").replace("\n", " ")).strip()
+    if len(s) > limit:
+        return s[: limit - 1] + "…"
+    return s
+
+
+def _parse_remote_digest_notes(notes_text):
+    sections = {"git": [], "active": [], "jobs": [], "convs": []}
+    cur = None
+    for raw_line in str(notes_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line == "[Git 版本]":
+            cur = "git"
+            continue
+        if line == "[執行中]":
+            cur = "active"
+            continue
+        if line == "[近期任務]":
+            cur = "jobs"
+            continue
+        if line == "[Antigravity 對話]":
+            cur = "convs"
+            continue
+        if cur and line.startswith("- "):
+            sections[cur].append(line[2:].strip())
+    return sections
+
+
+def _format_compact_job_line(raw_job_line):
+    parts = [p.strip() for p in str(raw_job_line or "").split("|", 3)]
+    if len(parts) == 4:
+        ts_str = status_reporter.format_local_timestamp(parts[0])
+        return f"[{parts[1]}/{parts[2]}] {ts_str} {_trim_one_line(parts[3], 48)}"
+    return _trim_one_line(raw_job_line, 70)
+
+
+def _format_compact_git_line(raw_git_line):
+    parts = [p.strip() for p in str(raw_git_line or "").split("|", 2)]
+    if len(parts) == 3:
+        ts_str = status_reporter.format_local_timestamp(parts[1])
+        return f"{parts[0]}（{ts_str}）{_trim_one_line(parts[2], 45)}"
+    return _trim_one_line(raw_git_line, 72)
+
+
+def _format_compact_conv_line(raw_conv_line):
+    m = re.match(r"^(.*?)\s*@\s*(\S+(?:\s+\S+)?)$", str(raw_conv_line or "").strip())
+    if m:
+        ts_str = status_reporter.format_local_timestamp(m.group(2))
+        return f"{_trim_one_line(m.group(1), 48)} @ {ts_str}"
+    return _trim_one_line(raw_conv_line, 64)
 
 
 def _format_deterministic_query_reply(user_text, status_snapshot=None, local_digest=None, local_device=None):
@@ -353,34 +409,50 @@ def _format_deterministic_query_reply(user_text, status_snapshot=None, local_dig
         sections.append(f"\n🖥️ {dev}（{status_reporter.clean(heartbeats.get(dev) or '未偵測心跳')}）")
         run_items = running.get(dev) or []
         if run_items:
-            sections.append("• 執行中：" + "；".join(status_reporter.clean(x) for x in run_items[:3]))
+            sections.append("• 執行中：" + "；".join(_trim_one_line(x, 45) for x in run_items[:2]))
         if dev == local_dev and isinstance(local_digest, dict):
             git_info = local_digest.get("git")
             if isinstance(git_info, dict) and git_info.get("rev"):
-                dirty_tag = "（工作區有未提交變更）" if git_info.get("dirty") else ""
+                dirty_tag = " [未提交變更]" if git_info.get("dirty") else ""
+                git_ts = status_reporter.format_local_timestamp(git_info.get("committed_at"))
                 sections.append(
-                    f"• Git 版本：{git_info.get('rev')}（{git_info.get('committed_at')}）{git_info.get('subject')}{dirty_tag}"
+                    f"• 版本：{git_info.get('rev')}（{git_ts}）{_trim_one_line(git_info.get('subject'), 45)}{dirty_tag}"
                 )
-            jobs = local_digest.get("recent_jobs") or []
-            if jobs:
-                sections.append("• 近期派工任務：")
-                for j in jobs[:3]:
-                    sections.append(f"  - [{j.get('state')}/{j.get('engine')}] {j.get('stamp')}：{j.get('summary')}")
-            else:
-                sections.append("• 近期派工任務：尚無紀錄")
             convs = local_digest.get("conversations") or []
             if convs:
-                sections.append("• Antigravity 近期對話：")
+                sections.append("• Antigravity 對話：")
                 for c in convs[:3]:
                     st = str(c.get("run_state") or "").replace("RUN_STATE_", "") or "IDLE"
-                    ut = str(c.get("update_time") or "")[:19].replace("T", " ")
+                    ut = status_reporter.format_local_timestamp(c.get("update_time"))
                     ut_part = f" @ {ut}" if ut else ""
-                    sections.append(f"  - [{st}] {c.get('title')} ({c.get('short_id')}){ut_part}")
+                    sections.append(f"  - [{st}] {_trim_one_line(c.get('title'), 38)}{ut_part}")
+            jobs = local_digest.get("recent_jobs") or []
+            if jobs:
+                sections.append("• 近期派工：")
+                for j in jobs[:2]:
+                    j_ts = status_reporter.format_local_timestamp(j.get("stamp"))
+                    sections.append(
+                        f"  - [{j.get('state')}/{j.get('engine')}] {j_ts} {_trim_one_line(j.get('summary'), 48)}"
+                    )
+            else:
+                sections.append("• 近期派工：尚無紀錄")
         else:
             dg = digests.get(dev)
             notes = dg.get("notes") if isinstance(dg, dict) else (dg if isinstance(dg, str) else "")
             if notes:
-                sections.append(status_reporter.clean(notes)[:900])
+                parsed = _parse_remote_digest_notes(notes)
+                if parsed["git"]:
+                    sections.append("• 版本：" + _format_compact_git_line(parsed["git"][0]))
+                if parsed["convs"]:
+                    sections.append("• Antigravity 對話：")
+                    for c_line in parsed["convs"][:3]:
+                        sections.append(f"  - {_format_compact_conv_line(c_line)}")
+                if parsed["jobs"]:
+                    sections.append("• 近期派工：")
+                    for j_line in parsed["jobs"][:2]:
+                        sections.append(f"  - {_format_compact_job_line(j_line)}")
+                if not any(parsed.values()):
+                    sections.append("• " + _trim_one_line(notes, 180))
             else:
                 sections.append("• 尚無遠端近況摘要（等待該機下次心跳或任務完成回寫）")
     return "\n".join(sections)
