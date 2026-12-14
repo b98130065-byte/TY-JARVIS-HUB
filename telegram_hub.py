@@ -55,6 +55,7 @@ AGENT_PREFIX_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 SLASH_CMD_RE = re.compile(r"^/(?P<cmd>[a-zA-Z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s+(?P<arg>.*))?$", re.DOTALL)
+ACCEPT_VERDICT_RE = re.compile(r"^\[\s*(?P<verdict>PASS|通過|退回|REJECT)\s*\](?:\s*(?P<note>.*))?$", re.IGNORECASE | re.DOTALL)
 
 DEFAULT_RULES = {
     "version": 3,
@@ -1308,6 +1309,17 @@ class TelegramCommandHub:
         text = ctx.get("text", "").strip()
         if not text:
             return {"handled": False, "reason": "empty_text"}
+
+        m_acc = ACCEPT_VERDICT_RE.match(text)
+        if m_acc:
+            raw_v = m_acc.group("verdict").strip().upper()
+            note = (m_acc.group("note") or "").strip()
+            if raw_v in {"PASS", "通過"}:
+                return self._handle_approve(self.device_name, note or "Telegram [PASS] 驗收結案")
+            summary = self.control_action_fn("REJECT", self.device_name, note or "Telegram [退回] 需修正")
+            msg = f"↩️ 退回重審已送出（目標：{self.device_name}）\n{summary}"
+            self.client.send_message(msg, chat_id=self.allowed_chat_id)
+            return {"handled": True, "action": "reject", "target": self.device_name, "summary": summary}
 
         m_cmd = SLASH_CMD_RE.match(text)
         if m_cmd:

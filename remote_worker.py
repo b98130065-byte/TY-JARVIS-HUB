@@ -50,6 +50,7 @@ DEVICE_AGENT_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 DEVICE_PREFIX_RE = re.compile(r"^\[\s*(?P<device>[A-Z0-9][A-Z0-9_-]{0,31})\s*\](?P<rest>.*)$", re.IGNORECASE)
+SKILL_PREFIX_RE = re.compile(r"^\[\s*skill\s*[:：]\s*(?P<skill>[A-Za-z0-9._-]+)\s*\](?P<rest>.*)$", re.IGNORECASE | re.DOTALL)
 GITHUB_URL_RE = re.compile(
     r"https://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)(?:\.git)?(?=[/?#\s).,;!?\'\"\]）】>]|$)",
     re.IGNORECASE,
@@ -483,12 +484,40 @@ def _spawn_restarted_worker():
     subprocess.Popen(cmd, **kwargs)
 
 
+def _inject_skill_directive(text):
+    m = SKILL_PREFIX_RE.match(str(text or "").strip())
+    if not m:
+        return None, str(text or "").strip()
+    skill_name = m.group("skill").strip()
+    rest = (m.group("rest") or "").strip()
+    if not rest:
+        return skill_name, ""
+    return skill_name, f"【指定技能】請務必優先載入並嚴格遵守技能：`{skill_name}`。\n{rest}"
+
+
+def try_fast_skill_route(raw, device_name=None):
+    skill_name, formatted = _inject_skill_directive(raw)
+    if not skill_name or not formatted:
+        return None
+    if len(formatted) > 1600 or DENIED.search(formatted) or clean(formatted) != formatted:
+        return None
+    cfg = telegram_hub.load_routing_rules()
+    dev = status_reporter.get_device_name(device_name).upper()
+    dev_cfg = (cfg.get("device_projects") or {}).get(dev) or {}
+    default_eng = str(dev_cfg.get("default_engine") or "ANTIGRAVITY").strip().upper()
+    target = "CODEX" if default_eng == "CODEX" else "ANTIGRAVITY"
+    return target, formatted, skill_name
+
+
 def try_fast_explicit_route(raw):
     m = re.match(r"^(ANTIGRAVITY|CODEX|GPT|PIPELINE)(?:\s*[:：]\s*|\s+)(.+)$", raw, re.IGNORECASE | re.DOTALL)
     if not m:
         return None
     target = m.group(1).upper()
     intent = m.group(2).strip()
+    skill_name, formatted = _inject_skill_directive(intent)
+    if skill_name:
+        intent = formatted
     if not intent or len(intent) > 1600 or DENIED.search(intent) or clean(intent) != intent:
         return None
     return target, intent
@@ -1335,7 +1364,17 @@ def execute_cmd_action(
         if m_thr and m_int:
             ok_ans, ans_detail = answer_interaction(m_thr.group(1), m_int.group(1), target_label)
             extra = f"；CodexHost互動回覆={'OK' if ok_ans else ans_detail}"
+        closed_info = _apply_acceptance_on_work_root(root, verdict="PASS", target=cmd_info.get("arg") or "", note=target_label)
+        if closed_info and closed_info.get("updated"):
+            extra += f"；已結案 CLOSED ({closed_info['token'][:8]})"
         return f"已寫入放行標記：{target_label} ({stamp}){extra}"
+
+    if action == "REJECT":
+        reason = clean(cmd_info["payload"] or "人工退回重審")[:300]
+        rej_info = _apply_acceptance_on_work_root(root, verdict="REJECT", target=cmd_info.get("arg") or "", note=reason)
+        if rej_info and rej_info.get("updated"):
+            return f"已退回重審 REVIEW ({rej_info['token'][:8]})：{reason}"
+        return f"目前無可退回的 DONE 任務（原因已記錄：{reason}）"
 
     if action == "UPDATE":
         ws_file = workspace_md_path(root)
@@ -1668,6 +1707,8 @@ def process(
     }
     if not row:
         stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        started_mono = time.monotonic()
+        skill_used = ""
         db.execute("INSERT INTO jobs(token, rev, state, stamp, list_id, task_id) VALUES (?, ?, 'RUNNING', ?, ?, ?)",
                    (token, fresh_rev, stamp, list_id, task["id"]))
         db.commit()
@@ -1686,15 +1727,23 @@ def process(
                     else task
                 )
                 raw = task_input(effective_task)
-                fast_hit = (
-                    try_fast_explicit_route(raw)
+                skill_hit = (
+                    try_fast_skill_route(raw, device_name=device_name)
                     if (classify is route and fast_explicit_prefix_enabled())
                     else None
                 )
-                if fast_hit is not None:
-                    which, intent = fast_hit
+                if skill_hit is not None:
+                    which, intent, skill_used = skill_hit
                 else:
-                    which, intent = classify(raw)
+                    fast_hit = (
+                        try_fast_explicit_route(raw)
+                        if (classify is route and fast_explicit_prefix_enabled())
+                        else None
+                    )
+                    if fast_hit is not None:
+                        which, intent = fast_hit
+                    else:
+                        which, intent = classify(raw)
             notes_with_result(task.get("notes", ""), token, "ANTIGRAVITY -> CODEX", "")
             path = job_dir(token, root, fresh_rev)
             engine, result = execute(which, intent, path)
@@ -1702,18 +1751,23 @@ def process(
             if not result:
                 raise Review("empty backend result")
         except Exception as exc:
+            finished_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+            duration_sec = round(max(0.0, time.monotonic() - started_mono), 3)
             if isinstance(exc, (Review, Unavailable)):
                 failure_text = clean(str(exc))[:300]
             else:
                 detail = clean(str(exc)).strip().replace("\r", " ").replace("\n", " ")
                 failure_text = f"{type(exc).__name__}: {detail}"[:300] if detail else type(exc).__name__
             cur = db.execute(
-                "UPDATE jobs SET state='REVIEW', failure=?, notified_status='ERROR' "
+                "UPDATE jobs SET state='REVIEW', failure=?, notified_status='ERROR', finished_at=?, duration_sec=?, skill_name=? "
                 "WHERE token=? AND COALESCE(notified_status, '') != 'ERROR'",
-                (failure_text, token),
+                (failure_text, finished_at, duration_sec, skill_used or None, token),
             )
             if cur.rowcount == 0:
-                db.execute("UPDATE jobs SET state='REVIEW', failure=? WHERE token=?", (failure_text, token))
+                db.execute(
+                    "UPDATE jobs SET state='REVIEW', failure=?, finished_at=?, duration_sec=?, skill_name=? WHERE token=?",
+                    (failure_text, finished_at, duration_sec, skill_used or None, token),
+                )
             db.commit()
             print(f"REVIEW {token[:12]}: {type(exc).__name__}", flush=True)
             if cur.rowcount > 0:
@@ -1740,8 +1794,12 @@ def process(
             return
         finally:
             _CURRENT_TASK_META.reset(ctx_token)
-        db.execute("UPDATE jobs SET state='READY_ACK', engine=?, result=? WHERE token=?",
-                   (engine, result, token))
+        finished_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        duration_sec = round(max(0.0, time.monotonic() - started_mono), 3)
+        db.execute(
+            "UPDATE jobs SET state='READY_ACK', engine=?, result=?, finished_at=?, duration_sec=?, skill_name=? WHERE token=?",
+            (engine, result, finished_at, duration_sec, skill_used or None, token),
+        )
         db.commit()
         row = ("READY_ACK", fresh_rev, engine, result)
     if row[0] != "READY_ACK":
@@ -1767,7 +1825,8 @@ def notes_with_result(notes, token, engine, result):
     base = clean(notes or "")
     # Use a relative path on the phone; do not publish local account or machine paths.
     header = (f"{RESULT_MARKER} [{token}]\n"
-              f"引擎：{engine}\n產出目錄：WORKSPACE/jobs/{token[:8]}/\n")
+              f"引擎：{engine}\n產出目錄：WORKSPACE/jobs/{token[:8]}/\n"
+              f"驗收：回覆 [PASS] 結案或 [退回] 說明原因\n")
     prefix = base + ("\n\n" if base else "") + header
     room = NOTE_LIMIT - len(prefix)
     if room < 100:
@@ -1873,10 +1932,129 @@ def schema(db):
     db.execute("CREATE TABLE IF NOT EXISTS jobs(token TEXT PRIMARY KEY, rev TEXT NOT NULL, "
                "state TEXT NOT NULL, stamp TEXT NOT NULL, engine TEXT, result TEXT)")
     cols = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
-    for name in ("list_id", "task_id", "failure", "notified_status"):
+    for name, col_type in (
+        ("list_id", "TEXT"),
+        ("task_id", "TEXT"),
+        ("failure", "TEXT"),
+        ("notified_status", "TEXT"),
+        ("finished_at", "TEXT"),
+        ("duration_sec", "REAL"),
+        ("skill_name", "TEXT"),
+        ("review_verdict", "TEXT"),
+        ("review_note", "TEXT"),
+        ("closed_at", "TEXT"),
+    ):
         if name not in cols:
-            db.execute(f"ALTER TABLE jobs ADD COLUMN {name} TEXT")
+            db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {col_type}")
     db.commit()
+
+
+def apply_job_acceptance(db, verdict, target="", note=""):
+    norm = str(verdict or "").strip().upper()
+    if norm in {"PASS", "APPROVE", "通過", "結案"}:
+        canon = "PASS"
+        next_state = "CLOSED"
+    elif norm in {"REJECT", "FAIL", "退回"}:
+        canon = "REJECT"
+        next_state = "REVIEW"
+    else:
+        return {"updated": False, "reason": "invalid_verdict"}
+
+    needle = str(target or "").strip()
+    row = None
+    if needle:
+        row = db.execute(
+            "SELECT token, state FROM jobs WHERE state='DONE' AND (token LIKE ? OR task_id=?) ORDER BY stamp DESC LIMIT 1",
+            (f"{needle}%", needle),
+        ).fetchone()
+    if row is None:
+        row = db.execute(
+            "SELECT token, state FROM jobs WHERE state='DONE' ORDER BY stamp DESC LIMIT 1"
+        ).fetchone()
+    if row is None:
+        return {"updated": False, "reason": "no_done_job"}
+
+    tok = row[0]
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    safe_note = clean(note or "")[:300]
+    db.execute(
+        "UPDATE jobs SET state=?, review_verdict=?, review_note=?, closed_at=? WHERE token=?",
+        (next_state, canon, safe_note, now_iso, tok),
+    )
+    db.commit()
+    return {"updated": True, "token": tok, "state": next_state, "verdict": canon, "closed_at": now_iso}
+
+
+def _apply_acceptance_on_work_root(root, verdict, target="", note=""):
+    db_path = (WORK if root is None else Path(root)) / "worker.sqlite3"
+    if not db_path.is_file():
+        return None
+    conn = None
+    try:
+        conn = _open_worker_db(db_path)
+        schema(conn)
+        return apply_job_acceptance(conn, verdict=verdict, target=target, note=note)
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def collect_worker_stats(db_path=None):
+    target = (WORK / "worker.sqlite3") if db_path is None else Path(db_path)
+    if not target.is_file():
+        return {
+            "total": 0,
+            "by_state": {},
+            "by_engine": {},
+            "avg_duration_sec": None,
+            "success_rate_pct": None,
+            "recent": [],
+        }
+    conn = None
+    try:
+        conn = _open_worker_db(target)
+        schema(conn)
+        rows = conn.execute(
+            "SELECT token, state, engine, stamp, duration_sec, skill_name, review_verdict FROM jobs ORDER BY stamp DESC"
+        ).fetchall()
+    finally:
+        if conn is not None:
+            conn.close()
+
+    by_state = {}
+    by_engine = {}
+    durations = []
+    for _, state, engine, _, dur, _, _ in rows:
+        st = str(state or "UNKNOWN").upper()
+        eng = str(engine or "UNASSIGNED").upper()
+        by_state[st] = by_state.get(st, 0) + 1
+        by_engine[eng] = by_engine.get(eng, 0) + 1
+        if isinstance(dur, (int, float)) and dur >= 0:
+            durations.append(float(dur))
+
+    total = len(rows)
+    succeeded = by_state.get("DONE", 0) + by_state.get("CLOSED", 0)
+    return {
+        "total": total,
+        "by_state": by_state,
+        "by_engine": by_engine,
+        "avg_duration_sec": round(sum(durations) / len(durations), 2) if durations else None,
+        "success_rate_pct": round((succeeded / total) * 100.0, 1) if total else None,
+        "recent": [
+            {
+                "token": str(r[0])[:8],
+                "state": r[1],
+                "engine": r[2] or "",
+                "stamp": status_reporter.format_local_timestamp(r[3]),
+                "duration_sec": r[4],
+                "skill": r[5] or "",
+                "verdict": r[6] or "",
+            }
+            for r in rows[:5]
+        ],
+    }
 
 
 def self_test():
@@ -2027,13 +2205,16 @@ def main():
     status_reporter._configure_stdio()
     p = argparse.ArgumentParser()
     group = p.add_mutually_exclusive_group(required=True)
-    for option in ("--self-test", "--authorize", "--once", "--live"):
+    for option in ("--self-test", "--authorize", "--stats", "--once", "--live"):
         group.add_argument(option, action="store_true")
     a = p.parse_args()
     if a.self_test:
         self_test()
         return
     env_load()
+    if a.stats:
+        print(json.dumps(collect_worker_stats(), ensure_ascii=False, indent=2))
+        return
     if a.authorize:
         authorize()
         return
