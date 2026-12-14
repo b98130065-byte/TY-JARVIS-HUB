@@ -1196,6 +1196,32 @@ class TestTelegramNotificationsAndWorkerIntegration(unittest.TestCase):
             self.assertIn("已清除 1 個評估沙盒", summary)
             self.assertFalse(sb_dir.exists())
 
+    def test_cli_send_photo_files_redacts_caption_and_validates_extension(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "bipv_a.png"
+            p2 = Path(tmp) / "bipv_b.jpg"
+            bad = Path(tmp) / "note.txt"
+            p1.write_bytes(b"\x89PNG\r\n\x1a\nfake1")
+            p2.write_bytes(b"\xff\xd8\xff\xe0fake2")
+            bad.write_text("not an image", encoding="utf-8")
+
+            fake_bot = FakeTelegramClient()
+            with patch.object(telegram_hub, "TelegramBotClient", return_value=fake_bot), patch.object(
+                status_reporter, "env_load"
+            ):
+                results = telegram_hub.main(
+                    ["--send-photo", str(p1), str(p2), "--caption", "BIPV 預覽 sk-secret-1234567890"]
+                )
+            self.assertEqual(len(results), 2)
+            self.assertEqual(len(fake_bot.sent_photos), 2)
+            self.assertIn("(1/2)", fake_bot.sent_photos[0]["caption"])
+            self.assertIn("(2/2)", fake_bot.sent_photos[1]["caption"])
+            self.assertNotIn("sk-secret-1234567890", fake_bot.sent_photos[0]["caption"])
+            self.assertIn("[REDACTED]", fake_bot.sent_photos[0]["caption"])
+
+            with self.assertRaises(telegram_hub.TelegramHubError):
+                telegram_hub.send_photo_files(bad, client=fake_bot)
+
 
 if __name__ == "__main__":
     unittest.main()

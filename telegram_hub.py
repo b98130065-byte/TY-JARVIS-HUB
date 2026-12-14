@@ -1522,6 +1522,32 @@ def start_telegram_hub_thread(device_name=None, rules_path=None, **hub_kwargs):
     return hub
 
 
+def send_photo_files(photo_paths, caption="", client=None, timeout=25):
+    paths = [photo_paths] if isinstance(photo_paths, (str, Path)) else list(photo_paths or [])
+    if not paths:
+        raise TelegramHubError("no photo path specified")
+    resolved = []
+    for raw in paths:
+        p = Path(raw)
+        if not p.is_file():
+            raise TelegramHubError(f"photo file not found: {p.name}")
+        if p.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+            raise TelegramHubError(f"unsupported photo extension: {p.suffix}")
+        resolved.append(p)
+    bot = client or TelegramBotClient()
+    results = []
+    base_cap = redact_secrets(caption or "").strip()
+    total = len(resolved)
+    for idx, photo in enumerate(resolved, 1):
+        if base_cap:
+            cap = f"{base_cap} ({idx}/{total})" if total > 1 else base_cap
+        else:
+            cap = f"🖼️ {photo.name}" + (f" ({idx}/{total})" if total > 1 else "")
+        res = bot.send_photo(photo, caption=cap, timeout=timeout)
+        results.append(res)
+    return results
+
+
 def main(argv=None):
     status_reporter._configure_stdio()
     status_reporter.env_load()
@@ -1530,6 +1556,8 @@ def main(argv=None):
     group.add_argument("--listen", action="store_true", help="Run Long Polling listener in foreground")
     group.add_argument("--send-test", action="store_true", help="Send ready confirmation message to Telegram group")
     group.add_argument("--notify", default=None, help="Send a custom message to Telegram group")
+    group.add_argument("--send-photo", nargs="+", default=None, metavar="IMAGE_PATH", help="Send one or more PNG/JPG images to Telegram group")
+    parser.add_argument("--caption", default="", help="Optional caption used with --send-photo")
     args = parser.parse_args(argv)
 
     if args.send_test:
@@ -1541,6 +1569,13 @@ def main(argv=None):
         res = TelegramBotClient().send_message(args.notify)
         print(f"TELEGRAM NOTIFY SENT: message_id={res.get('message_id')}", flush=True)
         return res
+
+    if args.send_photo:
+        results = send_photo_files(args.send_photo, caption=args.caption)
+        for photo, res in zip(args.send_photo, results):
+            mid = res.get("message_id") if isinstance(res, dict) else None
+            print(f"TELEGRAM PHOTO SENT: message_id={mid} file={Path(photo).name}", flush=True)
+        return results
 
     hub = TelegramCommandHub()
     try:
