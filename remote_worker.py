@@ -2047,10 +2047,6 @@ def main():
         db.execute("UPDATE jobs SET state='REVIEW' WHERE state='RUNNING'")
         db.commit()
         svc = connect()
-        matches = [x for x in pages(svc.tasklists().list, maxResults=100) if x.get("title") == "JARVIS_INBOX"]
-        if len(matches) != 1:
-            raise Review("expected exactly one JARVIS_INBOX")
-        list_id = matches[0]["id"]
         device_name = status_reporter.get_device_name()
         status_list_name = status_reporter.get_status_list_name()
         hb_interval = status_reporter.get_heartbeat_interval()
@@ -2067,6 +2063,28 @@ def main():
             except Exception as tg_exc:
                 print(f"telegram hub start skipped ({type(tg_exc).__name__})", flush=True)
         try:
+            startup_delay = 15
+            list_id = None
+            while list_id is None:
+                try:
+                    matches = [x for x in pages(svc.tasklists().list, maxResults=100) if x.get("title") == "JARVIS_INBOX"]
+                    if len(matches) != 1:
+                        raise Review("expected exactly one JARVIS_INBOX")
+                    list_id = matches[0]["id"]
+                except Review:
+                    raise
+                except Exception as init_exc:
+                    if a.once:
+                        raise
+                    init_code = getattr(getattr(init_exc, "resp", None), "status", None)
+                    if init_code in (401, 403):
+                        raise Review("Google Tasks access blocked") from None
+                    print(
+                        f"startup inbox lookup paused {startup_delay}s ({type(init_exc).__name__}, status={init_code})",
+                        flush=True,
+                    )
+                    time.sleep(startup_delay)
+                    startup_delay = min(300, startup_delay * 2)
             while True:
                 try:
                     reaped_count = bg.reap()
