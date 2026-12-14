@@ -75,11 +75,27 @@ class TestDigestLedgerAndJarvisBrain(unittest.TestCase):
                     "update_time": "2026-12-13T15:11:00Z",
                 }
             ]
+            fake_repo = Path(tmp) / "repo"
+            (fake_repo / ".git").mkdir(parents=True)
+
+            class _FakeProc:
+                def __init__(self, rc, stdout):
+                    self.returncode = rc
+                    self.stdout = stdout
+                    self.stderr = ""
+
+            def fake_git_runner(cmd, **kwargs):
+                if "log" in cmd:
+                    return _FakeProc(0, "f834869|2026-12-14 00:02:10 +0800|feat: add Jarvis Master Brain\n")
+                return _FakeProc(0, " M remote_worker.py\n")
+
             svc = FakeGoogleTasksService(["JARVIS_INBOX", "JARVIS_STATUS"])
             with patch.object(antigravity_bridge, "list_recent_conversations", return_value=fake_convs):
                 digest = status_reporter.collect_local_digest(
                     device_name="PC-01",
                     work_root=work_root,
+                    repo_root=fake_repo,
+                    git_runner=fake_git_runner,
                     now=dt.datetime(2026, 12, 13, 23, 15),
                 )
                 self.assertEqual(digest["device"], "PC-01")
@@ -88,6 +104,13 @@ class TestDigestLedgerAndJarvisBrain(unittest.TestCase):
                 self.assertNotIn("sk-secret-1234567890", digest["recent_jobs"][0]["summary"])
                 self.assertIn("[REDACTED]", digest["recent_jobs"][0]["summary"])
                 self.assertEqual(len(digest["conversations"]), 1)
+                self.assertEqual(digest["git"]["rev"], "f834869")
+                self.assertTrue(digest["git"]["dirty"])
+                formatted = status_reporter.format_digest_notes(digest)
+                self.assertIn("[Git 版本]", formatted)
+                self.assertIn("f834869 | 2026-12-14 00:02:10 +0800", formatted)
+                self.assertIn("[工作區有未提交變更]", formatted)
+                self.assertIn("@ 2026-12-13 15:11:00", formatted)
 
                 # Publish twice -> second call patches in place rather than duplicating
                 status_reporter.publish_device_digest(

@@ -673,12 +673,75 @@ def _read_active_tasks_brief(work_root=None):
     return out
 
 
+def _resolve_git_exe():
+    import shutil
+
+    override = os.environ.get("JARVIS_GIT_EXE", "").strip()
+    if override and Path(override).is_file():
+        return str(Path(override).resolve())
+    found = shutil.which("git")
+    if found:
+        return found
+    if os.name == "nt":
+        for cand in (
+            r"C:\Program Files\Git\cmd\git.exe",
+            r"C:\Program Files (x86)\Git\cmd\git.exe",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git\cmd\git.exe",
+        ):
+            if Path(cand).is_file():
+                return cand
+    return "git"
+
+
+def _read_git_head_info(repo_root=None, runner=None):
+    base = ROOT if repo_root is None else Path(repo_root)
+    if not (base / ".git").exists():
+        return None
+    run_fn = runner or subprocess.run
+    git_bin = "git" if runner is not None else _resolve_git_exe()
+    kwargs = {
+        "cwd": str(base),
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 5,
+        "check": False,
+    }
+    if os.name == "nt" and runner is None:
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = run_fn([git_bin, "log", "-1", "--format=%h|%ci|%s"], **kwargs)
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            return None
+        parts = res.stdout.strip().split("|", 2)
+        if len(parts) < 3:
+            return None
+        dirty = False
+        try:
+            st = run_fn([git_bin, "status", "--porcelain", "--untracked-files=no"], **kwargs)
+            dirty = st.returncode == 0 and bool((st.stdout or "").strip())
+        except Exception:
+            dirty = False
+        return {
+            "rev": clean(parts[0]).strip()[:12],
+            "committed_at": clean(parts[1]).strip()[:25],
+            "subject": clean(parts[2]).replace("\r", " ").replace("\n", " ").strip()[:100],
+            "dirty": dirty,
+        }
+    except Exception:
+        return None
+
+
 def collect_local_digest(
     device_name=None,
     work_root=None,
+    repo_root=None,
     max_jobs=5,
     max_conversations=4,
     include_antigravity=True,
+    include_git=True,
+    git_runner=None,
     now=None,
 ):
     dev = get_device_name(device_name)
@@ -690,6 +753,7 @@ def collect_local_digest(
         quota = ""
     active = _read_active_tasks_brief(work_root=work_root)
     recent_jobs = _read_recent_sqlite_jobs(work_root=work_root, limit=max_jobs)
+    git_info = _read_git_head_info(repo_root=repo_root, runner=git_runner) if include_git else None
     conversations = []
     if include_antigravity:
         try:
@@ -705,6 +769,7 @@ def collect_local_digest(
         "device": dev,
         "updated_at": ts.isoformat(timespec="seconds"),
         "quota": quota,
+        "git": git_info,
         "active": active,
         "recent_jobs": recent_jobs,
         "conversations": conversations,
@@ -720,6 +785,14 @@ def format_digest_notes(digest):
     ]
     if digest.get("quota"):
         lines.append(f"quota: {clean(digest['quota'])}")
+
+    git_info = digest.get("git")
+    if isinstance(git_info, dict) and git_info.get("rev"):
+        dirty_tag = " [工作區有未提交變更]" if git_info.get("dirty") else ""
+        lines.append("[Git 版本]")
+        lines.append(
+            f"- {git_info.get('rev', '')} | {git_info.get('committed_at', '')} | {git_info.get('subject', '')}{dirty_tag}"
+        )
 
     lines.append("[執行中]")
     active = digest.get("active") or []
@@ -745,7 +818,9 @@ def format_digest_notes(digest):
         lines.append("[Antigravity 對話]")
         for c in convs[:4]:
             st = str(c.get("run_state") or "").replace("RUN_STATE_", "") or "IDLE"
-            lines.append(f"- [{st}] {c.get('title', '')} ({c.get('short_id', '')})")
+            ut = str(c.get("update_time") or "")[:19].replace("T", " ")
+            ut_part = f" @ {ut}" if ut else ""
+            lines.append(f"- [{st}] {c.get('title', '')} ({c.get('short_id', '')}){ut_part}")
 
     return sanitize_notes("\n".join(lines)) or ""
 

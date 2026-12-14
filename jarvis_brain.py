@@ -53,8 +53,12 @@ BRAIN_SYSTEM_PROMPT = (
     "- PC-02：專職 EMS 能源管理系統、數據採集與分析、Modbus/電錶/空壓機/冰水機（預設代理：Codex）\n"
     "- 跨專案整合才透過 GitHub 進行。\n\n"
     "請根據使用者最新訊息、短期對話紀錄，以及「雙機即時狀態與近況摘要帳本」，回傳嚴格 JSON：\n"
-    "1. action='QUERY'：使用者在詢問狀態、進度、剛剛或最近執行的任務結果、有哪些對話或任務在跑。\n"
-    "   → 直接根據帳本資料在 reply 中具體彙報，嚴禁編造帳本上沒有的結果；若無紀錄請誠實說明。\n"
+    "1. action='QUERY'：使用者在詢問狀態、進度、同步時間、專案版本、剛剛或最近執行的任務結果、有哪些對話或任務在跑。\n"
+    "   → 務必同時整合帳本中的三種來源回答（不可只看單一區塊而漏報）：\n"
+    "     (a) `[Git 版本]`：該機目前同步到的 commit 版本號、提交時間、摘要及是否有未提交變更。\n"
+    "     (b) `[Antigravity 對話]`：本機進行中與近期手動/自動對話標題與更新時間。\n"
+    "     (c) `[執行中]` 與 `[近期任務]`：經由 TY-JARVIS 派工執行的任務紀錄。\n"
+    "   → 嚴禁編造帳本上沒有的資料；若某台機器尚無同步摘要請明確說明。\n"
     "2. action='CHAT'：一般討論、構想評估、追問剛才的回覆細節，或尚未需要電腦動工。\n"
     "   → 直接在 reply 中清楚回覆。\n"
     "3. action='DISPATCH'：使用者明確要求 PC-01 或 PC-02 執行具體工作（如畫圖、寫程式、修改檔案、跑分析、檢查專案、評估 GitHub Repo）。\n"
@@ -351,19 +355,27 @@ def _format_deterministic_query_reply(user_text, status_snapshot=None, local_dig
         if run_items:
             sections.append("• 執行中：" + "；".join(status_reporter.clean(x) for x in run_items[:3]))
         if dev == local_dev and isinstance(local_digest, dict):
+            git_info = local_digest.get("git")
+            if isinstance(git_info, dict) and git_info.get("rev"):
+                dirty_tag = "（工作區有未提交變更）" if git_info.get("dirty") else ""
+                sections.append(
+                    f"• Git 版本：{git_info.get('rev')}（{git_info.get('committed_at')}）{git_info.get('subject')}{dirty_tag}"
+                )
             jobs = local_digest.get("recent_jobs") or []
             if jobs:
-                sections.append("• 近期任務：")
+                sections.append("• 近期派工任務：")
                 for j in jobs[:3]:
                     sections.append(f"  - [{j.get('state')}/{j.get('engine')}] {j.get('stamp')}：{j.get('summary')}")
             else:
-                sections.append("• 近期任務：尚無紀錄")
+                sections.append("• 近期派工任務：尚無紀錄")
             convs = local_digest.get("conversations") or []
             if convs:
                 sections.append("• Antigravity 近期對話：")
                 for c in convs[:3]:
                     st = str(c.get("run_state") or "").replace("RUN_STATE_", "") or "IDLE"
-                    sections.append(f"  - [{st}] {c.get('title')} ({c.get('short_id')})")
+                    ut = str(c.get("update_time") or "")[:19].replace("T", " ")
+                    ut_part = f" @ {ut}" if ut else ""
+                    sections.append(f"  - [{st}] {c.get('title')} ({c.get('short_id')}){ut_part}")
         else:
             dg = digests.get(dev)
             notes = dg.get("notes") if isinstance(dg, dict) else (dg if isinstance(dg, str) else "")
