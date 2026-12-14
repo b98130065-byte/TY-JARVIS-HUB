@@ -710,7 +710,7 @@ class TelegramBotClient:
             payload["parse_mode"] = parse_mode
         return self.api_call("sendMessage", payload=payload, timeout=timeout)
 
-    def send_photo(self, photo_path, caption="", chat_id=None, reply_markup=None, timeout=20):
+    def send_photo(self, photo_path, caption="", chat_id=None, reply_markup=None, timeout=90):
         if not self.token:
             raise TelegramHubError("TELEGRAM_BOT_TOKEN is not configured")
         target_chat = get_chat_id(chat_id if chat_id is not None else self.default_chat_id)
@@ -941,7 +941,7 @@ def notify_task_status(
         for idx, photo in enumerate(valid_photos, 1):
             try:
                 cap = f"🖼️ 渲染示意圖 ({idx}/{len(valid_photos)}) · {photo.name}"
-                client.send_photo(photo, caption=cap, timeout=max(15, int(timeout)))
+                client.send_photo(photo, caption=cap, timeout=max(90, int(timeout)))
             except Exception as exc:
                 print(f"TELEGRAM PHOTO WARN ({type(exc).__name__})", flush=True)
     return res
@@ -1522,7 +1522,7 @@ def start_telegram_hub_thread(device_name=None, rules_path=None, **hub_kwargs):
     return hub
 
 
-def send_photo_files(photo_paths, caption="", client=None, timeout=25):
+def send_photo_files(photo_paths, caption="", client=None, timeout=90):
     paths = [photo_paths] if isinstance(photo_paths, (str, Path)) else list(photo_paths or [])
     if not paths:
         raise TelegramHubError("no photo path specified")
@@ -1558,6 +1558,7 @@ def main(argv=None):
     group.add_argument("--notify", default=None, help="Send a custom message to Telegram group")
     group.add_argument("--send-photo", nargs="+", default=None, metavar="IMAGE_PATH", help="Send one or more PNG/JPG images to Telegram group")
     parser.add_argument("--caption", default="", help="Optional caption used with --send-photo")
+    parser.add_argument("--timeout", type=int, default=90, help="HTTP timeout in seconds for --send-photo (default 90)")
     args = parser.parse_args(argv)
 
     if args.send_test:
@@ -1571,7 +1572,7 @@ def main(argv=None):
         return res
 
     if args.send_photo:
-        results = send_photo_files(args.send_photo, caption=args.caption)
+        results = send_photo_files(args.send_photo, caption=args.caption, timeout=max(10, int(args.timeout)))
         for photo, res in zip(args.send_photo, results):
             mid = res.get("message_id") if isinstance(res, dict) else None
             print(f"TELEGRAM PHOTO SENT: message_id={mid} file={Path(photo).name}", flush=True)
