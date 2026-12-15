@@ -21,6 +21,7 @@ import unicodedata
 
 import antigravity_bridge
 import codexhost_bridge
+import complexity_router
 import status_reporter
 import telegram_hub
 
@@ -116,6 +117,7 @@ def clean(s):
         "TELEGRAM_BOT_TOKEN",
         "ANTIGRAVITY_CSRF_TOKEN",
         "JARVIS_ANTIGRAVITY_CSRF_TOKEN",
+        "LITELLM_MASTER_KEY",
     ):
         if os.environ.get(k):
             s = s.replace(os.environ[k], "[REDACTED]")
@@ -187,8 +189,70 @@ TASK_RULES = ("Return only an analysis or draft. Do not use tools, run commands,
               "If a task needs an action, describe what needs human approval instead.")
 
 
-def api_answer(intent, codex_fallback=False):
+def _litellm_router_base_url():
+    raw_flag = os.environ.get("ENABLE_LITELLM_ROUTER", "false").strip().lower()
+    if raw_flag not in {"1", "true", "yes", "on", "enabled"}:
+        return ""
+    raw_url = os.environ.get("LITELLM_BASE_URL", "").strip()
+    if not raw_url:
+        raw_url = str(complexity_router.load_complexity_rules().get("litellm_base_url") or "").strip()
+    if not raw_url:
+        return ""
+    from urllib.parse import urlparse
+    parsed = urlparse(raw_url)
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme not in {"http", "https"} or host not in {"127.0.0.1", "localhost", "::1"}:
+        raise Review("LITELLM_BASE_URL must point to loopback host")
+    base = raw_url.rstrip("/")
+    return base if base.endswith("/v1") else f"{base}/v1"
+
+
+def api_answer(intent, codex_fallback=False, tier_info=None):
     from openai import OpenAI
+    litellm_url = _litellm_router_base_url()
+    if litellm_url and not codex_fallback:
+        decision = tier_info if isinstance(tier_info, dict) else (
+            complexity_router.classify_task(intent)
+            if complexity_router.is_complexity_router_enabled()
+            else None
+        )
+        model = str((decision or {}).get("litellm_model") or "jarvis-fast")
+        api_key = os.environ.get("LITELLM_MASTER_KEY", "").strip() or "jarvis-local"
+        meta = _CURRENT_TASK_META.get()
+        with OpenAI(api_key=api_key, base_url=litellm_url, timeout=40, max_retries=0) as client:
+            try:
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": TASK_RULES},
+                        {"role": "user", "content": intent},
+                    ],
+                    max_tokens=1600,
+                )
+            except Exception as exc:
+                if decision and decision.get("tier") == "deep" and complexity_router.is_quota_error(str(exc)):
+                    downgraded = complexity_router.downgrade_on_quota(decision)
+                    if isinstance(meta, dict):
+                        meta["complexity"] = downgraded
+                        meta["tier_prefix"] = downgraded["prefix"]
+                    resp = client.chat.completions.create(
+                        model=downgraded["litellm_model"],
+                        messages=[
+                            {"role": "system", "content": TASK_RULES},
+                            {"role": "user", "content": intent},
+                        ],
+                        max_tokens=1600,
+                    )
+                else:
+                    raise
+        text = ""
+        if getattr(resp, "choices", None):
+            msg = getattr(resp.choices[0], "message", None)
+            text = (getattr(msg, "content", "") or "").strip()
+        if not text:
+            raise Review("incomplete LiteLLM response")
+        return text
+
     fallback_var = "JARVIS_OPENAI_CODEX_FALLBACK_MODEL" if codex_fallback else "JARVIS_OPENAI_MODEL"
     model = os.environ.get(fallback_var)
     key = os.environ.get("OPENAI_API_KEY")
@@ -893,7 +957,34 @@ def _find_installed_agy_exe():
     return None
 
 
+def _resolve_gemini_cli_exe():
+    if "JARVIS_GEMINI_EXE" in os.environ:
+        raw = os.environ.get("JARVIS_GEMINI_EXE", "").strip()
+        if not raw:
+            raise Unavailable("native executable not configured: JARVIS_GEMINI_EXE")
+        p = Path(raw)
+        allowed_exts = {".exe", ".cmd", ".bat"} if os.name == "nt" else None
+        if not p.is_absolute() or not p.is_file() or (allowed_exts is not None and p.suffix.lower() not in allowed_exts):
+            raise Unavailable("native executable not configured: JARVIS_GEMINI_EXE")
+        return str(p.resolve())
+    found = shutil.which("gemini")
+    if found and Path(found).is_file():
+        return str(Path(found).resolve())
+    raise Unavailable("native executable not configured: JARVIS_GEMINI_EXE")
+
+
+def is_gemini_fast_channel_configured():
+    if os.environ.get("JARVIS_GEMINI_EXE", "").strip():
+        return True
+    raw = os.environ.get("ENABLE_GEMINI_CLI_FAST_CHANNEL", "").strip().lower()
+    if raw in {"1", "true", "yes", "on", "enabled"}:
+        return bool(shutil.which("gemini"))
+    return False
+
+
 def _resolve_cli_exe(which):
+    if which == "GEMINI":
+        return _resolve_gemini_cli_exe()
     var = "JARVIS_AGY_EXE" if which == "ANTIGRAVITY" else "JARVIS_CODEX_EXE"
     if var in os.environ:
         exe = restricted_exe(var)
@@ -1015,13 +1106,19 @@ def run_headless_agent(
     active_file=None,
     task_meta=None,
     work_root=None,
+    model_override=None,
 ):
     if not isinstance(prompt, str) or not prompt.strip():
         raise Review("empty backend prompt")
     if os.environ.get("JARVIS_ISOLATION_VERIFIED") != "1":
         raise Unavailable("local backend requires verified isolation")
     eng_raw = str(engine or "").strip().upper()
-    which = "ANTIGRAVITY" if eng_raw in {"ANTIGRAVITY", "AGY"} else "CODEX"
+    if eng_raw in {"ANTIGRAVITY", "AGY"}:
+        which = "ANTIGRAVITY"
+    elif eng_raw in {"GEMINI", "GEMINI_CLI"}:
+        which = "GEMINI"
+    else:
+        which = "CODEX"
     mode = mode or exec_mode()
     read_only = verifier or mode == "plan"
     run_cwd = Path(work_dir)
@@ -1055,10 +1152,25 @@ def run_headless_agent(
             answer = Path(receipt) / "answer.txt"
             exe = _resolve_cli_exe(which)
             if which == "ANTIGRAVITY":
+                agy_model = str(model_override or "").strip()
+                if agy_model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", agy_model):
+                    raise Review("invalid Antigravity CLI model")
+                agy_model_args = ["--model", agy_model] if agy_model else []
                 cmd = [exe, "--sandbox", "--mode",
-                       "plan" if read_only else "accept-edits", "--output-format", "json", "-p", full_prompt]
+                       "plan" if read_only else "accept-edits", "--output-format", "json",
+                       *agy_model_args, "-p", full_prompt]
+            elif which == "GEMINI":
+                gem_model = (
+                    str(model_override or "").strip()
+                    or os.environ.get("JARVIS_GEMINI_FAST_MODEL", "").strip()
+                    or "gemini-2.5-flash"
+                )
+                if gem_model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", gem_model):
+                    raise Review("invalid Gemini CLI model")
+                gem_model_args = ["-m", gem_model] if gem_model else []
+                cmd = [exe, *gem_model_args, "-p", full_prompt]
             else:
-                model = os.environ.get("JARVIS_CODEX_CLI_MODEL", "").strip()
+                model = str(model_override or "").strip() or os.environ.get("JARVIS_CODEX_CLI_MODEL", "").strip()
                 if model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", model):
                     raise Review("invalid JARVIS_CODEX_CLI_MODEL")
                 model_args = ["--model", model] if model else []
@@ -1130,6 +1242,17 @@ def run_headless_agent(
                 if not o["response"].strip():
                     raise Review("empty Antigravity result")
                 return o["response"]
+            if which == "GEMINI":
+                raw_out = (stdout or "").strip()
+                if not raw_out:
+                    raise Review("empty Gemini CLI result")
+                try:
+                    o = json.loads(raw_out)
+                    if isinstance(o, dict) and isinstance(o.get("response"), str) and o["response"].strip():
+                        return o["response"].strip()
+                except ValueError:
+                    pass
+                return raw_out
             if not answer.is_file() or is_redirect(answer) or answer.stat().st_size > 100000:
                 raise Review("Codex output missing or invalid")
             return answer.read_text(encoding="utf-8-sig")
@@ -1139,7 +1262,7 @@ def run_headless_agent(
 
 def local_reply(
     which, intent, p, mode=None, verifier=False, active_file=None, task_meta=None,
-    publish_fallback=True,
+    publish_fallback=True, tier_info=None,
 ):
     if not isinstance(intent, str) or not intent.strip():
         raise Review("empty backend prompt")
@@ -1147,7 +1270,7 @@ def local_reply(
         raise Unavailable("local backend requires verified isolation")
     mode = mode or exec_mode()
     job_manifest(p)
-    project_dir = get_default_project_dir() if (which in {"ANTIGRAVITY", "CODEX"} and not verifier) else None
+    project_dir = get_default_project_dir() if (which in {"ANTIGRAVITY", "CODEX", "GEMINI"} and not verifier) else None
     base_dir = project_dir if project_dir is not None else p
     run_cwd = base_dir if verifier else prepare_workspace(intent, base_dir)
     meta = task_meta if task_meta is not None else _CURRENT_TASK_META.get()
@@ -1158,6 +1281,15 @@ def local_reply(
     derived_active_file = active_file if active_file is not None else (
         p.parent.parent / "active_tasks.json" if p.parent.name == "jobs" else None
     )
+    resolved_tier = tier_info if isinstance(tier_info, dict) else (
+        meta.get("complexity") if isinstance(meta, dict) else None
+    )
+    model_override = None
+    if which == "GEMINI" and isinstance(resolved_tier, dict):
+        model_override = resolved_tier.get("gemini_model")
+    elif which == "ANTIGRAVITY" and isinstance(resolved_tier, dict):
+        env_key = "JARVIS_AGY_DEEP_MODEL" if resolved_tier.get("tier") == "deep" else "JARVIS_AGY_FAST_MODEL"
+        model_override = os.environ.get(env_key, "").strip() or None
     agent_options = dict(
         work_dir=run_cwd,
         ref_project_dir=project_dir,
@@ -1167,6 +1299,8 @@ def local_reply(
         task_meta=meta,
         work_root=derived_work_root,
     )
+    if model_override:
+        agent_options["model_override"] = model_override
     project = Path(run_cwd).resolve()
     can_handoff = (
         which == "ANTIGRAVITY" and mode == "workspace-write" and not verifier
@@ -1332,7 +1466,7 @@ def resolve_task_ownership(task, device_name=None):
     return {"owned": bool(targets) or accept_unassigned_tasks(), "kind": "NORMAL", "prompt_title": None}
 
 
-def _dispatch_antigravity_via_bridge(intent, p):
+def _dispatch_antigravity_via_bridge(intent, p, tier_info=None):
     if not antigravity_bridge.is_bridge_enabled():
         raise antigravity_bridge.AntigravityBridgeUnavailable("Antigravity bridge disabled")
     if os.environ.get("JARVIS_ISOLATION_VERIFIED") != "1":
@@ -1342,6 +1476,10 @@ def _dispatch_antigravity_via_bridge(intent, p):
         raise antigravity_bridge.AntigravityBridgeUnavailable("Antigravity bridge not configured or unreachable")
     reg_path = work_root / "active_tasks.json"
     meta = _CURRENT_TASK_META.get()
+    resolved_tier = tier_info if isinstance(tier_info, dict) else (
+        meta.get("complexity") if isinstance(meta, dict) else None
+    )
+    bridge_model = resolved_tier.get("antigravity_model") if isinstance(resolved_tier, dict) else None
     project_dir = get_default_project_dir()
     base_dir = project_dir if project_dir is not None else p
     run_cwd = prepare_workspace(intent, base_dir)
@@ -1359,7 +1497,7 @@ def _dispatch_antigravity_via_bridge(intent, p):
     if run_cwd is not None:
         full_prompt = f"【工作目錄】{run_cwd}\n" + full_prompt
     task_title = (meta or {}).get("title", "") if isinstance(meta, dict) else ""
-    out = antigravity_bridge.dispatch_to_antigravity_conversation(
+    bridge_kwargs = dict(
         task_prompt=full_prompt,
         title=task_title or intent,
         work_root=work_root,
@@ -1368,6 +1506,24 @@ def _dispatch_antigravity_via_bridge(intent, p):
         ),
         on_conversation_finished=lambda cid: unregister_active_task_by_thread(cid, path=reg_path),
     )
+    if bridge_model:
+        bridge_kwargs["model"] = bridge_model
+    try:
+        out = antigravity_bridge.dispatch_to_antigravity_conversation(**bridge_kwargs)
+    except antigravity_bridge.AntigravityBridgeError as exc:
+        if (
+            isinstance(resolved_tier, dict)
+            and resolved_tier.get("tier") == "deep"
+            and complexity_router.is_quota_error(str(exc))
+        ):
+            downgraded = complexity_router.downgrade_on_quota(resolved_tier)
+            if isinstance(meta, dict):
+                meta["complexity"] = downgraded
+                meta["tier_prefix"] = downgraded["prefix"]
+            bridge_kwargs["model"] = downgraded["antigravity_model"]
+            out = antigravity_bridge.dispatch_to_antigravity_conversation(**bridge_kwargs)
+        else:
+            raise
     if isinstance(meta, dict) and run_cwd is not None:
         new_imgs = _collect_new_preview_images(run_cwd, before_images)
         if new_imgs:
@@ -1396,11 +1552,22 @@ def dispatch_codexhost_fallback(intent, p):
         raise
 
 
-def dispatch(which, intent, p):
+def dispatch(which, intent, p, target_files=None):
+    meta = _CURRENT_TASK_META.get()
+    tier_info = None
+    if complexity_router.is_complexity_router_enabled():
+        existing_tier = meta.get("complexity") if isinstance(meta, dict) else None
+        if isinstance(existing_tier, dict) and target_files is None:
+            tier_info = existing_tier
+        else:
+            tier_info = complexity_router.classify_task(intent, target_files=target_files)
+            if isinstance(meta, dict):
+                meta["complexity"] = tier_info
+                meta["tier_prefix"] = tier_info["prefix"]
+
     if which == "CODEXHOST":
         work_root = p.parent.parent if p.parent.name == "jobs" else WORK
         reg_path = work_root / "active_tasks.json"
-        meta = _CURRENT_TASK_META.get()
         effective_intent = inject_workspace_constraints(intent, root=work_root)
         try:
             fn = codexhost_bridge.dispatch_to_codexhost
@@ -1424,21 +1591,35 @@ def dispatch(which, intent, p):
             print("CodexHost unavailable; falling back to local Codex / Antigravity CLI", flush=True)
             return dispatch_codexhost_fallback(intent, p)
     if which == "GPT":
+        if tier_info is not None and _litellm_router_base_url():
+            return "GPT", api_answer(intent, tier_info=tier_info)
         return "GPT", api_answer(intent)
     if which == "PIPELINE":
         return pipeline(intent, p)
+    if which == "GEMINI":
+        return "GEMINI", local_reply("GEMINI", intent, p, tier_info=tier_info)
+    if (
+        tier_info is not None
+        and tier_info.get("tier") == "fast"
+        and which in {"ANTIGRAVITY", "CODEX"}
+        and is_gemini_fast_channel_configured()
+    ):
+        try:
+            return "GEMINI", local_reply("GEMINI", intent, p, tier_info=tier_info)
+        except Unavailable:
+            pass
     if which == "ANTIGRAVITY":
         try:
-            return "ANTIGRAVITY", _dispatch_antigravity_via_bridge(intent, p)
+            return "ANTIGRAVITY", _dispatch_antigravity_via_bridge(intent, p, tier_info=tier_info)
         except antigravity_bridge.AntigravityBridgeUnavailable:
             pass
         try:
-            return "ANTIGRAVITY", local_reply("ANTIGRAVITY", intent, p)
+            return "ANTIGRAVITY", local_reply("ANTIGRAVITY", intent, p, tier_info=tier_info)
         except Unavailable:
             if os.environ.get("JARVIS_AGY_TO_CODEX") != "1":
                 raise
     try:
-        return "CODEX", local_reply("CODEX", intent, p)
+        return "CODEX", local_reply("CODEX", intent, p, tier_info=tier_info)
     except Unavailable:
         if os.environ.get("JARVIS_CODEX_API_FALLBACK") != "1":
             raise
@@ -2079,10 +2260,21 @@ def process(
                         which, intent = classify(raw)
             notes_with_result(task.get("notes", ""), token, "ANTIGRAVITY -> CODEX", "")
             path = job_dir(token, root, fresh_rev)
+            tier_info = (
+                complexity_router.classify_task(intent)
+                if complexity_router.is_complexity_router_enabled()
+                else None
+            )
+            if tier_info is not None:
+                run_meta["complexity"] = tier_info
+                run_meta["tier_prefix"] = tier_info["prefix"]
             engine, result = execute(which, intent, path)
             result = clean(result).strip()[:12000]
             if not result:
                 raise Review("empty backend result")
+            final_tier = run_meta.get("complexity") or tier_info
+            if final_tier is not None:
+                result = complexity_router.format_tier_prefix(result, final_tier)[:12000]
         except Exception as exc:
             finished_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
             duration_sec = round(max(0.0, time.monotonic() - started_mono), 3)

@@ -94,5 +94,48 @@
   "default": {
     "device": "PC-01",
     "agent": "Antigravity"
+  },
+  "complexity_routing": {
+    "enabled": true,
+    "deep_keywords": [
+      "重構",
+      "架構",
+      "3D",
+      "AutoCAD",
+      "Blender",
+      "SolidWorks",
+      "排查",
+      "多檔",
+      "設計",
+      "遷移",
+      "優化"
+    ],
+    "max_fast_files": 2,
+    "litellm_base_url": "http://127.0.0.1:4000",
+    "tiers": {
+      "fast": {
+        "prefix": "[FAST]",
+        "channel": "gemini_cli",
+        "cli": "gemini",
+        "cli_args": ["-p"],
+        "fallback_cli": "agy",
+        "litellm_model": "jarvis-fast",
+        "gemini_model": "gemini-2.5-flash",
+        "antigravity_model": "flash"
+      },
+      "deep": {
+        "prefix": "[DEEP]",
+        "channel": "agy_or_codex",
+        "cli": "agy",
+        "cli_args": ["-p"],
+        "fallback_cli": "codex",
+        "litellm_model": "jarvis-deep",
+        "gemini_model": "gemini-2.5-pro",
+        "antigravity_model": "pro"
+      }
+    },
+    "quota_fallback": {
+      "jarvis-deep": "jarvis-fast"
+    }
   }
 }

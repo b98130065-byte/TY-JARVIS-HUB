@@ -1,0 +1,32 @@
+# LiteLLM Proxy Configuration Template for TY-JARVIS-HUB
+# Start on loopback only (127.0.0.1:4000) via: .\start_litellm.ps1
+# Requires GEMINI_API_KEY in .env or process environment (never hardcode keys here).
+
+model_list:
+  - model_name: jarvis-fast
+    litellm_params:
+      model: gemini/gemini-2.5-flash
+      api_key: os.environ/GEMINI_API_KEY
+      timeout: 45
+
+  - model_name: jarvis-deep
+    litellm_params:
+      model: gemini/gemini-2.5-pro
+      api_key: os.environ/GEMINI_API_KEY
+      timeout: 120
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 2
+  retry_after: 2
+  allowed_fails: 2
+  cooldown_time: 60
+  # Automatic downgrade on HTTP 429 / quota exhaustion: jarvis-deep -> jarvis-fast
+  fallbacks:
+    - jarvis-deep:
+        - jarvis-fast
+
+litellm_settings:
+  drop_params: true
+  set_verbose: false
+  request_timeout: 120
