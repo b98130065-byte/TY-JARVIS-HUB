@@ -1,4 +1,5 @@
 credentials.json
+remote_worker.py.bak
 token.json
 .env
 active_tasks.json

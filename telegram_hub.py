@@ -55,6 +55,11 @@ AGENT_PREFIX_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 SLASH_CMD_RE = re.compile(r"^/(?P<cmd>[a-zA-Z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s+(?P<arg>.*))?$", re.DOTALL)
+GIT_COMMAND_RE = re.compile(
+    r"^(?:@(?P<device>PC-0[12])\s+)?/(?P<cmd>git_status|sync_push)"
+    r"(?:@[A-Za-z0-9_]+)?(?:\s+(?P<arg>.*))?$",
+    re.IGNORECASE | re.DOTALL,
+)
 ACCEPT_VERDICT_RE = re.compile(r"^\[\s*(?P<verdict>PASS|通過|退回|REJECT)\s*\](?:\s*(?P<note>.*))?$", re.IGNORECASE | re.DOTALL)
 
 DEFAULT_RULES = {
@@ -1148,6 +1153,7 @@ class TelegramCommandHub:
         work_root=None,
         enable_brain=None,
         poll_timeout=25,
+        git_command_fn=None,
     ):
         self.client = client or TelegramBotClient()
         self.allowed_chat_id = get_chat_id(allowed_chat_id)
@@ -1171,6 +1177,7 @@ class TelegramCommandHub:
         self._stop_event = threading.Event()
         self._thread = None
         self._offset = None
+        self.git_command_fn = git_command_fn
 
     def _should_use_brain(self):
         if self._enable_brain is False:
@@ -1310,6 +1317,30 @@ class TelegramCommandHub:
         if not text:
             return {"handled": False, "reason": "empty_text"}
 
+        git_command = GIT_COMMAND_RE.fullmatch(text)
+        if git_command:
+            cmd = git_command["cmd"].lower()
+            target = (git_command["device"] or "").upper()
+            arg = (git_command["arg"] or "").strip()
+            if self.device_name.upper() != "PC-01" or target == "PC-02":
+                return {"handled": False, "reason": "wrong_device"}
+            if (cmd == "git_status" and arg) or (cmd == "sync_push" and (not arg or not target)):
+                report = "用法：/git_status 或 @PC-01 /sync_push <專案資料夾名稱>"
+            elif self.git_command_fn is None:
+                report = "Git 指令需由 PC-01 Worker 執行。"
+            else:
+                report = self.git_command_fn(cmd, arg)
+            safe_report = redact_secrets(report)
+            while safe_report:
+                end = len(safe_report)
+                if end > 3400:
+                    end = safe_report.rfind("\n", 0, 3400)
+                    if end <= 0:
+                        end = 3400
+                self.client.send_message(f"[PC-01] {safe_report[:end]}", chat_id=self.allowed_chat_id)
+                safe_report = safe_report[end:].lstrip("\n")
+            return {"handled": True, "action": cmd}
+
         m_acc = ACCEPT_VERDICT_RE.match(text)
         if m_acc:
             raw_v = m_acc.group("verdict").strip().upper()
@@ -1347,6 +1378,8 @@ class TelegramCommandHub:
                     "• 明確工作需求：總管自動分流至 PC-01（建模）或 PC-02（EMS）執行\n"
                     "• 零延遲直派前綴：[PC-01 | Antigravity] / [02] / CODEX: / ANTIGRAVITY:\n"
                     "• /status：查看 PC-01 / PC-02 心跳與執行中任務卡片\n"
+                    "• /git_status：盤點 PC-01 的 Git 工作目錄與待推送提交\n"
+                    "• @PC-01 /sync_push <專案資料夾名稱>：更新交接摘要並同步專案\n"
                     "• /stop [PC-01|PC-02|ALL]：停止指定主機執行中任務\n"
                     "• /approve [PC-01|PC-02|ALL] [備註]：核准放行待確認任務\n"
                     "• /clear：清除總管短期對話記憶"

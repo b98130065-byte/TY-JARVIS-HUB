@@ -271,7 +271,11 @@ class TestWorkerHeartbeatPidAndCmd(unittest.TestCase):
                 "JARVIS_AGY_EXE": str(fake_exe),
                 "DEVICE_NAME": "PC-01",
             }
-            with patch.dict(os.environ, env), patch.object(subprocess, "Popen", FakePopen):
+            with (
+                patch.dict(os.environ, env),
+                patch.object(subprocess, "Popen", FakePopen),
+                patch.object(remote_worker, "get_default_project_dir", return_value=None),
+            ):
                 out_codex = remote_worker.local_reply(
                     "CODEX",
                     "建立測試腳本",

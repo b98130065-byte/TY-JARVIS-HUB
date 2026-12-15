@@ -72,6 +72,28 @@ class Unavailable(Exception):
     """Backend has not started; a fallback cannot duplicate work."""
 
 
+class AntigravityCliFailure(Review):
+    """The Antigravity CLI finished with a recoverable failure."""
+
+
+PROJECTS_ROOT = Path(r"C:\Projects")
+GIT_HANDOFF_LOCK = threading.Lock()
+HANDOFF_PROMPT = (
+    "Update HANDOFF.md with the changes, verification actually completed and remaining work. "
+    "Exclude secrets and machine state. The Worker will commit and push after verifying the handoff."
+)
+AGY_QUOTA = re.compile(r"Individual quota reached|quota exceeded|\b429\b", re.IGNORECASE)
+GIT_PRIVATE_NAME = re.compile(
+    r"(?i)(?:^|/)(?:\.env(?:\.(?!example$)[^/]+)?|credentials\.json|token\.json|"
+    r"active_tasks\.json|id_(?:rsa|ed25519)|[^/]+\.(?:key|pem|pfx|p12))(?:$|/)"
+)
+GIT_PRIVATE_CONTENT = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{30,}|"
+    r"\d{6,15}:[A-Za-z0-9_-]{20,})\b"
+)
+
+
 def env_load():
     p = ROOT / ".env"
     if p.is_file():
@@ -404,6 +426,164 @@ def _run_git_cmd(args, cwd, runner=None, timeout=20):
     run_fn = runner or subprocess.run
     git_bin = "git" if runner is not None else _resolve_git_exe()
     return run_fn([git_bin, *args], **kwargs)
+
+
+def git_projects(roots):
+    for root in roots:
+        if not root.is_dir() or is_redirect(root):
+            continue
+        for folder, children, files in os.walk(root):
+            project = Path(folder)
+            if ".git" in children or ".git" in files:
+                if is_git_scan_entry(project / ".git"):
+                    yield project
+            children[:] = sorted(
+                name for name in children
+                if name != ".git" and is_git_scan_entry(project / name)
+            )
+
+
+def is_git_scan_entry(path):
+    try:
+        return not is_redirect(path)
+    except OSError:
+        return False
+
+
+def git_origin_name(url):
+    match = re.search(r"(?:^|[/:])([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url.strip())
+    return match[1] if match else ("無法辨識" if url.strip() else "未設定")
+
+
+def git_inventory(roots=None):
+    reports = []
+    for project in git_projects((PROJECTS_ROOT, ROOT) if roots is None else roots):
+        try:
+            branch = _run_git_cmd(["branch", "--show-current"], project)
+            status = _run_git_cmd(["-c", "core.fsmonitor=false", "status", "--porcelain"], project)
+            ahead = _run_git_cmd(["log", "@{u}..HEAD", "--oneline"], project)
+            origin = _run_git_cmd(["remote", "get-url", "origin"], project)
+        except (OSError, subprocess.TimeoutExpired):
+            reports.append(f"{project}\nGit 查詢逾時或無法啟動。")
+            continue
+        branch_label = (branch.stdout.strip() or "(detached HEAD)") if branch.returncode == 0 else "讀取失敗"
+        status_label = (status.stdout.rstrip() or "無") if status.returncode == 0 else "讀取失敗"
+        ahead_label = (ahead.stdout.rstrip() or "無") if ahead.returncode == 0 else "無上游分支或讀取失敗"
+        origin_label = git_origin_name(origin.stdout) if origin.returncode == 0 else "未設定"
+        reports.append(
+            f"{project}\n分支 {branch_label} · origin {origin_label}\n"
+            f"未提交修改\n{status_label}\n未推送提交（依本機上游追蹤資料）\n{ahead_label}"
+        )
+    return clean("\n\n".join(reports)) if reports else "找不到 Git 工作目錄。"
+
+
+def git_checked(project, *args):
+    result = _run_git_cmd(list(args), project, timeout=90)
+    if result.returncode:
+        raise Review(f"git {args[0]} 失敗（結束碼 {result.returncode}）。")
+    return result.stdout
+
+
+def check_handoff_repo(project):
+    branch = git_checked(project, "symbolic-ref", "--short", "HEAD").strip()
+    origin = git_checked(project, "remote", "get-url", "origin").strip()
+    if origin != git_checked(project, "remote", "get-url", "--push", "origin").strip():
+        raise Review("origin 的讀取與推送網址不同，無法核對待推送提交。")
+    for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"):
+        marker_path = git_checked(project, "rev-parse", "--path-format=absolute", "--git-path", marker)
+        if Path(marker_path.strip()).exists():
+            raise Review("請先完成進行中的 Git 合併、rebase 或 cherry-pick。")
+    return branch, origin
+
+
+def check_handoff_paths(paths):
+    for path in paths.split("\0"):
+        private_state = path.casefold().startswith("workspace/") and path != "WORKSPACE/.gitkeep"
+        if GIT_PRIVATE_NAME.search(path) or private_state:
+            raise Review("變更包含憑證或本機狀態檔，已停止同步。")
+
+
+def check_handoff_secrets(diff):
+    if any(GIT_PRIVATE_CONTENT.search(line) for line in diff.splitlines() if line.startswith("+")):
+        raise Review("Git 差異疑似含有憑證，已停止同步。")
+
+
+def handoff_content(project):
+    handoff = project / "HANDOFF.md"
+    if not handoff.is_file() or is_redirect(handoff):
+        return ""
+    return handoff.read_text(encoding="utf-8-sig").strip()
+
+
+def check_handoff_update(project, before):
+    if handoff_content(project) == before and git_checked(project, "status", "--porcelain").strip():
+        raise Review("專案仍有變更，但 Codex 未更新 HANDOFF.md。")
+
+
+def publish_handoff(project):
+    if not handoff_content(project):
+        raise Review("Codex 未產出有效的 HANDOFF.md。")
+    branch, _ = check_handoff_repo(project)
+    ref = f"refs/heads/{branch}"
+    remote = git_checked(project, "ls-remote", "--refs", "origin", ref).strip()
+    outgoing = "HEAD"
+    if remote:
+        before = remote.split()[0]
+        git_checked(project, "fetch", "--no-tags", "--no-write-fetch-head", "origin", ref)
+        git_checked(project, "merge-base", "--is-ancestor", before, "HEAD")
+        outgoing = f"{before}..HEAD"
+    diff_flags = ("--no-ext-diff", "--no-textconv", "--no-renames", "--unified=0")
+    git_history = ("log", "--root", "--format=", "--diff-merges=separate", "--no-renames")
+    if _run_git_cmd(["rev-parse", "--verify", "HEAD"], project).returncode == 0:
+        history_paths = git_checked(project, *git_history, "--name-only", "-z", outgoing)
+        check_handoff_paths(history_paths.lstrip("\n").replace("\0\n", "\0"))
+        check_handoff_secrets(git_checked(project, *git_history, "-p", *diff_flags, outgoing))
+    check_handoff_paths(git_checked(project, "diff", "--cached", "--no-renames", "--name-only", "-z"))
+    check_handoff_paths(git_checked(project, "ls-files", "--modified", "--others", "--exclude-standard", "-z"))
+    check_handoff_secrets(git_checked(project, "diff", "--cached", *diff_flags))
+    check_handoff_secrets(git_checked(project, "diff", *diff_flags))
+    git_checked(project, "add", "-A")
+    staged = git_checked(project, "diff", "--cached", "--no-renames", "--name-only", "-z")
+    check_handoff_paths(staged)
+    check_handoff_secrets(git_checked(project, "diff", "--cached", *diff_flags))
+    if staged:
+        git_checked(project, "commit", "-m", "chore(handoff): sync via codex")
+    git_checked(project, "push", "origin", f"HEAD:{ref}")
+    return git_checked(project, "rev-parse", "--short", "HEAD").strip()
+
+
+def run_telegram_git_command(command, name):
+    if command == "git_status":
+        return git_inventory()
+    if exec_mode() != "workspace-write":
+        return "目前的 Worker 執行模式不允許寫入或推送。"
+    if not re.fullmatch(r"[\w .-]+", name) or name in {".", ".."} or DENIED.search(name):
+        return "請指定一個受支援的專案資料夾名稱。"
+    matches = [
+        project for project in git_projects((PROJECTS_ROOT, ROOT))
+        if project.name.casefold() == name.casefold()
+        and not project.is_relative_to(WORK)
+        and not project.is_relative_to(ROOT / "sandbox_eval")
+    ]
+    if len(matches) != 1:
+        return "專案不存在，或有多個資料夾使用相同名稱。"
+    project = matches[0]
+    try:
+        with GIT_HANDOFF_LOCK:
+            destination = check_handoff_repo(project)
+            previous_handoff = handoff_content(project)
+            run_headless_agent(
+                "CODEX", "Summarize the existing Git changes. Edit HANDOFF.md only. " + HANDOFF_PROMPT,
+                project, ref_project_dir=project,
+            )
+            if check_handoff_repo(project) != destination:
+                raise Review("交接期間 Git 分支或遠端已變更，已停止推送。")
+            check_handoff_update(project, previous_handoff)
+            revision = publish_handoff(project)
+        return f"{project.name} 已核對 HANDOFF.md，並同步至 {revision}。"
+    except (OSError, ValueError, subprocess.TimeoutExpired, Review, Unavailable) as exc:
+        detail = clean(str(exc)) if isinstance(exc, (Review, Unavailable)) else type(exc).__name__
+        return f"{project.name} 同步未完成。{detail}"
 
 
 def maybe_auto_git_sync(
@@ -760,6 +940,11 @@ def _build_agent_prompt(prompt, ref_project_dir=None, mode=None, verifier=False,
     return "\n".join(guidance_blocks)
 
 
+def agy_cli_should_fallback(returncode, stdout, stderr):
+    output = "\n".join((stdout or "", stderr or ""))
+    return not CLI_DENIAL.search(output) and (returncode != 0 or bool(AGY_QUOTA.search(output)))
+
+
 def run_headless_agent(
     engine,
     prompt,
@@ -848,6 +1033,8 @@ def run_headless_agent(
                 raise Review(f"{which} execution timed out; no fallback or retry") from None
             finally:
                 unregister_active_task(proc.pid, path=reg_path)
+            if which == "ANTIGRAVITY" and agy_cli_should_fallback(proc.returncode, stdout, stderr):
+                raise AntigravityCliFailure(f"Antigravity CLI failure; return code {proc.returncode}")
             if proc.returncode != 0 or CLI_DENIAL.search(stderr or ""):
                 err_lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
                 tail = clean(err_lines[-1])[:160] if err_lines else ""
@@ -877,7 +1064,10 @@ def run_headless_agent(
         raise Review(f"{which} execution timed out; no fallback or retry") from None
 
 
-def local_reply(which, intent, p, mode=None, verifier=False, active_file=None, task_meta=None):
+def local_reply(
+    which, intent, p, mode=None, verifier=False, active_file=None, task_meta=None,
+    publish_fallback=True,
+):
     if not isinstance(intent, str) or not intent.strip():
         raise Review("empty backend prompt")
     if os.environ.get("JARVIS_ISOLATION_VERIFIED") != "1":
@@ -895,9 +1085,7 @@ def local_reply(which, intent, p, mode=None, verifier=False, active_file=None, t
     derived_active_file = active_file if active_file is not None else (
         p.parent.parent / "active_tasks.json" if p.parent.name == "jobs" else None
     )
-    out = run_headless_agent(
-        engine=which,
-        prompt=intent,
+    agent_options = dict(
         work_dir=run_cwd,
         ref_project_dir=project_dir,
         mode=mode,
@@ -906,6 +1094,50 @@ def local_reply(which, intent, p, mode=None, verifier=False, active_file=None, t
         task_meta=meta,
         work_root=derived_work_root,
     )
+    project = Path(run_cwd).resolve()
+    can_handoff = (
+        which == "ANTIGRAVITY" and mode == "workspace-write" and not verifier
+        and project_dir is not None and project == Path(project_dir).resolve()
+        and (project == ROOT or project.is_relative_to(PROJECTS_ROOT))
+        and (project / ".git").exists()
+    )
+    destination = None
+    if can_handoff and publish_fallback:
+        try:
+            if not git_checked(project, "status", "--porcelain").strip():
+                destination = check_handoff_repo(project)
+        except (Review, OSError, subprocess.TimeoutExpired):
+            pass
+    try:
+        out = run_headless_agent(engine=which, prompt=intent, **agent_options)
+    except AntigravityCliFailure:
+        if verifier:
+            raise
+        continuation = (
+            "Antigravity CLI exited unsuccessfully. Inspect existing changes before continuing "
+            "the same task; preserve completed work and do not duplicate side effects.\n"
+            + intent
+        )
+        if can_handoff:
+            continuation += "\n\n" + HANDOFF_PROMPT
+        if destination is not None:
+            with GIT_HANDOFF_LOCK:
+                previous_handoff = handoff_content(project)
+                out = run_headless_agent(
+                    engine="CODEX", prompt=continuation, **agent_options,
+                )
+                if check_handoff_repo(project) != destination:
+                    raise Review("交接期間 Git 分支或遠端已變更，已停止推送。")
+                check_handoff_update(project, previous_handoff)
+                revision = publish_handoff(project)
+            out += f"\n\nHANDOFF.md 已隨 {revision} 推送。"
+        else:
+            out = run_headless_agent(engine="CODEX", prompt=continuation, **agent_options)
+            if can_handoff:
+                out += "\n\n已保留本機交接，推送須等候專案狀態或驗收確認。"
+        if isinstance(meta, dict):
+            meta["agy_cli_fallback"] = True
+        out = "Antigravity CLI 失敗，已改由 Codex 接續。\n\n" + out
     job_manifest(p)
     return out
 
@@ -916,7 +1148,10 @@ def pipeline(intent, p, run=local_reply):
     feedback = ""
     for attempt in range(REVIEW_RETRIES + 1):
         before = job_manifest(p)
-        outcome = run("ANTIGRAVITY", intent + feedback, p)
+        if run is local_reply:
+            outcome = run("ANTIGRAVITY", intent + feedback, p, publish_fallback=False)
+        else:
+            outcome = run("ANTIGRAVITY", intent + feedback, p)
         manifest = job_manifest(p)
         if not manifest or before == manifest:
             raise Review("PIPELINE producer did not create or revise artifacts")
@@ -1673,6 +1908,8 @@ def maybe_start_telegram_hub(device_name=None, rules_path=None, starter=None, **
     if not telegram_hub.should_start_hub_listener(device_name=dev, rules_path=rules_path):
         return None
     start_fn = starter or telegram_hub.start_telegram_hub_thread
+    if starter is None:
+        hub_kwargs.setdefault("git_command_fn", run_telegram_git_command)
     return start_fn(device_name=dev, rules_path=rules_path, **hub_kwargs)
 
 
