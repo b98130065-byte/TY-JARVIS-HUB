@@ -50,6 +50,12 @@ DEVICE_AGENT_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 DEVICE_PREFIX_RE = re.compile(r"^\[\s*(?P<device>[A-Z0-9][A-Z0-9_-]{0,31})\s*\](?P<rest>.*)$", re.IGNORECASE)
+TASK_PC_TAG_RE = re.compile(r"\[\s*(PC-?\d+)\s*(?:\]|[|])", re.IGNORECASE)
+TASK_DEVICE_FIELD_RE = re.compile(
+    r"(?:^|\[)[ \t]*(?:[-*][ \t]+)?(?:MACHINE_ID|TARGET_MACHINE(?:_ID)?|TARGET_DEVICE|DEVICE_NAME|目標主機)"
+    r"[ \t]*[:=][ \t]*([A-Z0-9][A-Z0-9_-]{0,31})(?![A-Z0-9_-])",
+    re.IGNORECASE | re.MULTILINE,
+)
 SKILL_PREFIX_RE = re.compile(r"^\[\s*skill\s*[:：]\s*(?P<skill>[A-Za-z0-9._-]+)\s*\](?P<rest>.*)$", re.IGNORECASE | re.DOTALL)
 GITHUB_URL_RE = re.compile(
     r"https://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)(?:\.git)?(?=[/?#\s).,;!?\'\"\]）】>]|$)",
@@ -682,7 +688,7 @@ def try_fast_skill_route(raw, device_name=None):
     if len(formatted) > 1600 or DENIED.search(formatted) or clean(formatted) != formatted:
         return None
     cfg = telegram_hub.load_routing_rules()
-    dev = status_reporter.get_device_name(device_name).upper()
+    dev = task_worker_device(device_name)
     dev_cfg = (cfg.get("device_projects") or {}).get(dev) or {}
     default_eng = str(dev_cfg.get("default_engine") or "ANTIGRAVITY").strip().upper()
     target = "CODEX" if default_eng == "CODEX" else "ANTIGRAVITY"
@@ -833,7 +839,7 @@ def get_default_project_dir(device_name=None, rules_path=None):
         except OSError:
             return None
     cfg = telegram_hub.load_routing_rules(rules_path)
-    dev = status_reporter.get_device_name(device_name).upper()
+    dev = task_worker_device(device_name)
     dev_cfg = (cfg.get("device_projects") or {}).get(dev) or {}
     fallback_raw = str(dev_cfg.get("project_dir") or "").strip()
     if not fallback_raw:
@@ -945,6 +951,60 @@ def agy_cli_should_fallback(returncode, stdout, stderr):
     return not CLI_DENIAL.search(output) and (returncode != 0 or bool(AGY_QUOTA.search(output)))
 
 
+def redact_codex_error(value):
+    if isinstance(value, dict):
+        return {
+            clean(key): (
+                "[REDACTED]"
+                if re.search(r"api.?key|authorization|password|cookie|(?:access|refresh|id|session).?token|"
+                             r"secret|^token$|^prompt$|^input$|^headers$", key, re.I)
+                else redact_codex_error(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_codex_error(item) for item in value]
+    if isinstance(value, str):
+        value = re.sub(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", r"\1 [REDACTED]", value)
+        value = re.sub(r"(?i)(https?://)[^/\s@]+@", r"\1[REDACTED]@", value)
+        return clean(value)
+    return value
+
+
+def codex_error_objects(text):
+    decoder = json.JSONDecoder()
+    for opening in re.finditer(r"(?m)^[^{\r\n]*(\{)", text):
+        try:
+            body, _ = decoder.raw_decode(text, opening.start(1))
+        except ValueError:
+            continue
+        if isinstance(body, dict):
+            prefix = text[opening.start():opening.start(1)]
+            yield body, bool(re.search(r"(?i)\b(?:status|HTTP)(?: code)?\s+400\b|\b400 Bad Request\b", prefix))
+
+
+def codex_http_400(stdout, stderr):
+    for stream in (stdout or "", stderr or ""):
+        for event, http400 in codex_error_objects(stream):
+            if http400 or str(event.get("status")) == "400":
+                return redact_codex_error(event)
+            error = event.get("error")
+            message = error.get("message") if isinstance(error, dict) else event.get("message")
+            if isinstance(message, str):
+                for body, nested400 in codex_error_objects(message):
+                    if nested400 or str(body.get("status")) == "400":
+                        return redact_codex_error(body)
+    return None
+
+
+def save_codex_error400(body, directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="codex-error-", dir=directory) as staging:
+        receipt = Path(staging) / "error.json"
+        receipt.write_text(json.dumps(body, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        receipt.replace(directory / "codex_http_400.json")
+
+
 def run_headless_agent(
     engine,
     prompt,
@@ -998,9 +1058,14 @@ def run_headless_agent(
                 cmd = [exe, "--sandbox", "--mode",
                        "plan" if read_only else "accept-edits", "--output-format", "json", "-p", full_prompt]
             else:
+                model = os.environ.get("JARVIS_CODEX_CLI_MODEL", "").strip()
+                if model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", model):
+                    raise Review("invalid JARVIS_CODEX_CLI_MODEL")
+                model_args = ["--model", model] if model else []
                 cmd = [exe, "--ask-for-approval", "never", "exec",
                        "--sandbox", "read-only" if read_only else "workspace-write",
-                       "--skip-git-repo-check", "--ephemeral", "--output-last-message", str(answer), "-"]
+                       "--skip-git-repo-check", "--ephemeral", "--json", *model_args,
+                       "--output-last-message", str(answer), "-"]
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -1035,6 +1100,14 @@ def run_headless_agent(
                 unregister_active_task(proc.pid, path=reg_path)
             if which == "ANTIGRAVITY" and agy_cli_should_fallback(proc.returncode, stdout, stderr):
                 raise AntigravityCliFailure(f"Antigravity CLI failure; return code {proc.returncode}")
+            if which == "CODEX" and proc.returncode != 0:
+                body = codex_http_400(stdout, stderr)
+                if body is not None:
+                    try:
+                        save_codex_error400(body, resolved_work_root)
+                    except OSError:
+                        raise Review("CODEX HTTP 400; could not save the redacted response") from None
+                    raise Review("CODEX HTTP 400; redacted response saved to codex_http_400.json")
             if proc.returncode != 0 or CLI_DENIAL.search(stderr or ""):
                 err_lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
                 tail = clean(err_lines[-1])[:160] if err_lines else ""
@@ -1195,21 +1268,47 @@ def parse_codexhost_task(task):
     return {"device": device, "prompt_title": rest}
 
 
+def normalize_task_device(value):
+    name = (value or "").strip().upper()
+    pc = re.fullmatch(r"PC-?(\d+)", name)
+    return "PC-" + pc[1].lstrip("0").zfill(2) if pc else name
+
+
+def task_worker_device(device_name=None):
+    configured = os.environ.get("MACHINE_ID", "").strip()
+    return normalize_task_device(status_reporter.get_device_name(device_name or configured or None))
+
+
+def explicit_task_targets(task):
+    targets = set()
+    for key in ("title", "notes"):
+        value = unicodedata.normalize("NFKC", task.get(key) or "")
+        if key == "notes" and task.get("status") == "completed":
+            value = value.split(f"\n{RESULT_MARKER} [", 1)[0]
+        targets.update(normalize_task_device(tag) for tag in TASK_PC_TAG_RE.findall(value))
+        targets.update(normalize_task_device(tag) for tag in TASK_DEVICE_FIELD_RE.findall(value))
+    return targets - {"ALL"}
+
+
 def codexhost_matches_device(ch_info, device_name=None):
     target = ch_info.get("device")
     if not target or target == "ALL":
         return True
-    return target == status_reporter.get_device_name(device_name).upper()
+    return normalize_task_device(target) == task_worker_device(device_name)
 
 
 def resolve_task_ownership(task, device_name=None):
+    local_dev = task_worker_device(device_name)
+    targets = explicit_task_targets(task) if isinstance(task, dict) else set()
+    if targets - {local_dev}:
+        return {"owned": False, "kind": "NORMAL", "prompt_title": None}
     ch_info = parse_codexhost_task(task)
     if ch_info is not None:
         target = ch_info.get("device")
         if target:
             owned = codexhost_matches_device(ch_info, device_name)
         else:
-            owned = accept_unassigned_tasks()
+            owned = bool(targets) or accept_unassigned_tasks()
         return {"owned": owned, "kind": "CODEXHOST", "prompt_title": ch_info["prompt_title"]}
 
     if isinstance(task, dict):
@@ -1219,8 +1318,7 @@ def resolve_task_ownership(task, device_name=None):
             dev_tag = m_da.group("device").strip().upper()
             agent_tag = m_da.group("agent").strip().upper()
             if dev_tag not in {"CODEXHOST", "CMD", "HB"}:
-                local_dev = status_reporter.get_device_name(device_name).upper()
-                owned = dev_tag in {local_dev, "ALL"}
+                owned = normalize_task_device(dev_tag) in {local_dev, "ALL"}
                 rest = (m_da.group("rest") or "").strip()
                 prompt_title = f"{agent_tag}: {rest}" if rest else agent_tag
                 return {"owned": owned, "kind": "NORMAL", "prompt_title": prompt_title}
@@ -1228,11 +1326,10 @@ def resolve_task_ownership(task, device_name=None):
         if m:
             dev_tag = m.group("device").strip().upper()
             if dev_tag not in {"CODEXHOST", "CMD"}:
-                local_dev = status_reporter.get_device_name(device_name).upper()
-                owned = dev_tag in {local_dev, "ALL"}
+                owned = normalize_task_device(dev_tag) in {local_dev, "ALL"}
                 return {"owned": owned, "kind": "NORMAL", "prompt_title": (m.group("rest") or "").strip()}
 
-    return {"owned": accept_unassigned_tasks(), "kind": "NORMAL", "prompt_title": None}
+    return {"owned": bool(targets) or accept_unassigned_tasks(), "kind": "NORMAL", "prompt_title": None}
 
 
 def _dispatch_antigravity_via_bridge(intent, p):
@@ -1426,8 +1523,7 @@ def parse_cmd_task(task):
 
 
 def cmd_matches_device(cmd_info, device_name=None):
-    dev = status_reporter.get_device_name(device_name).upper()
-    return cmd_info["target"] in {dev, "ALL"}
+    return normalize_task_device(cmd_info["target"]) in {task_worker_device(device_name), "ALL"}
 
 
 def terminate_pid(pid):
@@ -1664,8 +1760,8 @@ def handle_cmd_task(
     cmd_info = parse_cmd_task(task)
     if cmd_info is None:
         return None
-    dev = status_reporter.get_device_name(device_name)
-    if not cmd_matches_device(cmd_info, dev):
+    dev = task_worker_device(device_name)
+    if not cmd_matches_device(cmd_info, dev) or explicit_task_targets(task) - {dev}:
         return {
             "handled": False,
             "skipped_other_device": True,
@@ -2094,20 +2190,22 @@ def acknowledge(
         existing = db.execute("SELECT state, notified_status FROM jobs WHERE token=?", (token,)).fetchone()
         if existing and existing[0] == "DONE" and existing[1] == "DONE":
             return
-        publish(db)
         try:
             live = api.get(tasklist=list_id, task=task_id).execute(num_retries=0)
             resolved_title = resolved_title or live.get("title", "")
             marker = f"{RESULT_MARKER} [{token}]"
-            if live.get("deleted"):
+            if live.get("deleted") or not resolve_task_ownership(live, device_name)["owned"]:
                 state = "STALE"
             elif live.get("status") == "completed":
                 state = "DONE" if marker in (live.get("notes") or "") else "STALE"
+                if state == "DONE":
+                    publish(db)
             elif hashlib.sha256(snapshot(live).encode()).hexdigest() != rev:
                 state = "STALE"
             elif not live.get("etag"):
                 state = "REVIEW"
             else:
+                publish(db)
                 notes = notes_with_result(live.get("notes", ""), token, engine, result)
                 req = api.patch(tasklist=list_id, task=task_id, body={"status": "completed", "notes": notes})
                 req.headers["If-Match"] = live["etag"]
@@ -2155,14 +2253,17 @@ def acknowledge(
         )
 
 
-def reconcile(db, api, list_id, publish=thread_safe_log, executor=None, root=None):
+def reconcile(db, api, list_id, publish=thread_safe_log, executor=None, root=None, device_name=None):
     for token, task_id, rev, engine, result in db.execute(
         "SELECT token, task_id, rev, engine, result FROM jobs "
         "WHERE state='READY_ACK' AND list_id=? AND task_id IS NOT NULL", (list_id,)
     ).fetchall():
         if executor is not None and executor.is_in_flight(token):
             continue
-        acknowledge(db, api, list_id, task_id, token, ("READY_ACK", rev, engine, result), publish, root=root)
+        acknowledge(
+            db, api, list_id, task_id, token, ("READY_ACK", rev, engine, result), publish,
+            root=root, device_name=device_name,
+        )
 
 
 def schema(db):
@@ -2433,9 +2534,17 @@ def _open_worker_db(db_path):
 
 
 def _run_task_in_background(db_path, list_id, task, device_name):
+    worker_api = connect().tasks()
+    try:
+        live = worker_api.get(tasklist=list_id, task=task["id"]).execute(num_retries=0)
+    except Exception as exc:
+        if getattr(getattr(exc, "resp", None), "status", None) in (404, 410):
+            return
+        raise
+    if live.get("deleted") or live.get("status") != "needsAction" or not resolve_task_ownership(live, device_name)["owned"]:
+        return
     with _open_worker_db(db_path) as worker_db:
-        worker_svc = connect()
-        process(worker_db, worker_svc.tasks(), list_id, task, device_name=device_name)
+        process(worker_db, worker_api, list_id, live, device_name=device_name)
 
 
 def main():
@@ -2465,7 +2574,7 @@ def main():
         db.execute("UPDATE jobs SET state='REVIEW' WHERE state='RUNNING'")
         db.commit()
         svc = connect()
-        device_name = status_reporter.get_device_name()
+        device_name = task_worker_device()
         status_list_name = status_reporter.get_status_list_name()
         hb_interval = status_reporter.get_heartbeat_interval()
         git_sync_interval = auto_git_sync_interval()
@@ -2534,7 +2643,7 @@ def main():
                         if hb_code in (401, 403):
                             raise
                         print(f"heartbeat skipped ({type(hb_exc).__name__})", flush=True)
-                    reconcile(db, svc.tasks(), list_id, executor=bg)
+                    reconcile(db, svc.tasks(), list_id, executor=bg, device_name=device_name)
                     pending = list(pages(svc.tasks().list, tasklist=list_id, showCompleted=False,
                                          showDeleted=False, showHidden=False, maxResults=100))
                     poll_inbox(
