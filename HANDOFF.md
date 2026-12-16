@@ -45,3 +45,14 @@
   - `TASKS_ALERT_COOLDOWN_SEC=1800`
   - `ENABLE_WORKTREE_ISOLATION=false`（如需啟用改為 `true`）
   - `ORCA_UPSTREAM_REPOS="stablyai/orca,stablyai/orca-community-plugins"`
+
+## 背景 Worker 診斷日誌 (`WORKSPACE/worker.log`)
+
+- 修改摘要：
+  - 於 `remote_worker.py` 新增 `worker_log()`（寫入 `WORKSPACE/worker.log`，經 `clean()` 遮罩任何金鑰／Token，超過 512 KB 自動輪替為 `worker.log.1`），記錄啟動、心跳跳過、Google Tasks 降級、輪詢例外退避、`REVIEW`、自動 Git 同步重載與 `STOP` 原因，避免 `pythonw.exe` 無視窗模式下無法追蹤停滯原因。
+  - 新增 `tests/test_worker_logging.py` 驗證遮罩與輪替。
+- 實際執行驗證：
+  - `E:\TY_JARVIS\.venv\Scripts\python.exe -m unittest discover -s tests -v`：75/75 全部通過。
+  - `E:\TY_JARVIS\.venv\Scripts\python.exe remote_worker.py --self-test`：全部 PASS。
+- 交接位置：
+  - 已提交並推送至 `origin/main`（不需額外設定 `.env` 變數，PC-01 將自動拉取並套用）。

@@ -31,6 +31,7 @@ import worktree_manager
 ROOT = Path(__file__).resolve().parent
 WORK = ROOT / "WORKSPACE"
 LOG = WORK / "shared_memory_log.md"
+WORKER_LOG = WORK / "worker.log"
 ACTIVE_TASKS = WORK / "active_tasks.json"
 APPROVALS = WORK / "approvals.json"
 WORKSPACE_MD = WORK / "WORKSPACE.md"
@@ -68,6 +69,7 @@ PREVIEW_IMAGE_EXTS = {".png", ".jpg", ".jpeg"}
 PREVIEW_SCAN_SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
 _CURRENT_TASK_META = contextvars.ContextVar("_CURRENT_TASK_META", default=None)
 _LOG_LOCK = threading.Lock()
+_WORKER_LOG_LOCK = threading.Lock()
 _ACTIVE_TASKS_LOCK = threading.Lock()
 _APPROVALS_LOCK = threading.Lock()
 _ACK_LOCK = threading.Lock()
@@ -124,6 +126,28 @@ def clean(s):
         if os.environ.get(k):
             s = s.replace(os.environ[k], "[REDACTED]")
     return SECRET.sub("[REDACTED]", s)
+
+
+def worker_log(message, log_path=None, max_bytes=524288):
+    """Append a sanitized timestamped diagnostic line to WORKSPACE/worker.log with simple rotation."""
+    target = WORKER_LOG if log_path is None else Path(log_path)
+    safe_msg = clean(str(message or "")).replace("\r", " ").replace("\n", " ").strip()
+    if not safe_msg:
+        return
+    stamp = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    line = f"[{stamp}] {safe_msg}\n"
+    try:
+        with _WORKER_LOG_LOCK:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_file() and not is_redirect(target) and target.stat().st_size >= max_bytes:
+                backup = target.with_name(target.name + ".1")
+                if backup.exists() and not is_redirect(backup):
+                    backup.unlink()
+                target.replace(backup)
+            with target.open("a", encoding="utf-8") as f:
+                f.write(line)
+    except OSError:
+        pass
 
 
 def normalize(s):
@@ -720,7 +744,9 @@ def maybe_auto_git_sync(
             "new_rev": new_rev[:7],
         }
     except Exception as exc:
-        print(f"auto git sync skipped ({type(exc).__name__})", flush=True)
+        msg = f"auto git sync skipped ({type(exc).__name__})"
+        print(msg, flush=True)
+        worker_log(msg)
         return current, {"updated": False, "reason": f"error:{type(exc).__name__}", "old_rev": "", "new_rev": ""}
 
 
@@ -2318,6 +2344,7 @@ def process(
                 )
             db.commit()
             print(f"REVIEW {token[:12]}: {type(exc).__name__}", flush=True)
+            worker_log(f"REVIEW {token[:12]} ({device_name or 'UNKNOWN'}): {type(exc).__name__}: {failure_text}")
             if cur.rowcount > 0:
                 try:
                     status_reporter.record_quota_usage(
@@ -2885,10 +2912,13 @@ def main():
         tasks_resilience = GoogleTasksResilienceController()
         tg_hub = None
         if not a.once:
+            worker_log(f"worker started (device={device_name}, pid={os.getpid()}, poll={POLL}s, git_sync={git_sync_interval}s)")
             try:
                 tg_hub = maybe_start_telegram_hub(device_name=device_name)
             except Exception as tg_exc:
-                print(f"telegram hub start skipped ({type(tg_exc).__name__})", flush=True)
+                msg = f"telegram hub start skipped ({type(tg_exc).__name__})"
+                print(msg, flush=True)
+                worker_log(msg)
         svc = None
         list_id = None
         try:
@@ -2934,7 +2964,9 @@ def main():
                         hb_code = getattr(getattr(hb_exc, "resp", None), "status", None)
                         if hb_code == 401:
                             raise
-                        print(f"heartbeat skipped ({type(hb_exc).__name__}, status={hb_code})", flush=True)
+                        msg = f"heartbeat skipped ({type(hb_exc).__name__}, status={hb_code})"
+                        print(msg, flush=True)
+                        worker_log(msg)
                     reconcile(db, svc.tasks(), list_id, executor=bg, device_name=device_name)
                     pending = list(pages(svc.tasks().list, tasklist=list_id, showCompleted=False,
                                          showDeleted=False, showHidden=False, maxResults=100))
@@ -2965,13 +2997,14 @@ def main():
                         tasks_resilience.record_failure(reason, device_name=device_name)
                         delay = min(300, max(60, startup_delay))
                         startup_delay = min(300, startup_delay * 2)
-                        print(
-                            f"google tasks degraded ({reason}); telegram hub stays online, retry in {delay}s",
-                            flush=True,
-                        )
+                        msg = f"google tasks degraded ({reason}); telegram hub stays online, retry in {delay}s"
+                        print(msg, flush=True)
+                        worker_log(msg)
                     else:
                         delay = min(300, delay * 2)
+                        msg = f"poll paused {delay}s ({type(exc).__name__}: {exc})"
                         print(f"poll paused {delay}s ({type(exc).__name__})", flush=True)
+                        worker_log(msg)
 
                 if not a.once:
                     last_git_sync_ts, sync_res = maybe_auto_git_sync(
@@ -2983,10 +3016,9 @@ def main():
                     if sync_res.get("updated"):
                         old_r = sync_res.get("old_rev", "")
                         new_r = sync_res.get("new_rev", "")
-                        print(
-                            f"AUTO GIT SYNC OK ({device_name}): {old_r} -> {new_r}; reloading worker",
-                            flush=True,
-                        )
+                        msg = f"AUTO GIT SYNC OK ({device_name}): {old_r} -> {new_r}; reloading worker"
+                        print(msg, flush=True)
+                        worker_log(msg)
                         _notify_telegram_task_event(
                             status="DONE",
                             agent="GIT_SYNC",
@@ -3013,6 +3045,7 @@ if __name__ == "__main__":
     try:
         main()
     except Review as exc:
+        worker_log(f"STOP: {exc}")
         raise SystemExit(f"STOP: {exc}") from None
     except KeyboardInterrupt:
         raise SystemExit(130) from None
