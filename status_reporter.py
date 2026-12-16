@@ -606,9 +606,13 @@ def send_heartbeat(
             break
 
     if existing and existing.get("id"):
-        return svc.tasks().patch(
-            tasklist=target_list_id, task=existing["id"], body=body
-        ).execute(num_retries=0)
+        try:
+            return svc.tasks().patch(
+                tasklist=target_list_id, task=existing["id"], body=body
+            ).execute(num_retries=0)
+        except Exception as exc:
+            if getattr(getattr(exc, "resp", None), "status", None) != 403:
+                raise
     return svc.tasks().insert(tasklist=target_list_id, body=body).execute(num_retries=0)
 
 
@@ -898,9 +902,13 @@ def publish_device_digest(
             break
 
     if existing and existing.get("id"):
-        return svc.tasks().patch(
-            tasklist=target_list_id, task=existing["id"], body=body
-        ).execute(num_retries=0)
+        try:
+            return svc.tasks().patch(
+                tasklist=target_list_id, task=existing["id"], body=body
+            ).execute(num_retries=0)
+        except Exception as exc:
+            if getattr(getattr(exc, "resp", None), "status", None) != 403:
+                raise
     return svc.tasks().insert(tasklist=target_list_id, body=body).execute(num_retries=0)
 
 

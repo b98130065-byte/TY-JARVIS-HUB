@@ -2932,9 +2932,9 @@ def main():
                             )
                     except Exception as hb_exc:
                         hb_code = getattr(getattr(hb_exc, "resp", None), "status", None)
-                        if hb_code in (401, 403):
+                        if hb_code == 401:
                             raise
-                        print(f"heartbeat skipped ({type(hb_exc).__name__})", flush=True)
+                        print(f"heartbeat skipped ({type(hb_exc).__name__}, status={hb_code})", flush=True)
                     reconcile(db, svc.tasks(), list_id, executor=bg, device_name=device_name)
                     pending = list(pages(svc.tasks().list, tasklist=list_id, showCompleted=False,
                                          showDeleted=False, showHidden=False, maxResults=100))
