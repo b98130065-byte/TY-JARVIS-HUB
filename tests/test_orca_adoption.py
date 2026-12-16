@@ -30,13 +30,22 @@ class TestOrcaAdoption(unittest.TestCase):
             events.append(kwargs)
 
         ctrl = remote_worker.GoogleTasksResilienceController(
-            cooldown_sec=600, notifier=fake_notify
+            cooldown_sec=600, min_failures_to_alert=2, notifier=fake_notify
         )
         is_err, reason = remote_worker._is_google_tasks_access_error(_DummyHttpError(403))
         self.assertTrue(is_err)
         self.assertIn("403", reason)
 
-        # First failure triggers Telegram alert
+        # Single transient failure does NOT spam Telegram; recovery is silent too
+        self.assertFalse(ctrl.record_failure(reason, device_name="PC-01", now_ts=900.0))
+        self.assertTrue(ctrl.degraded)
+        self.assertEqual(len(events), 0)
+        self.assertFalse(ctrl.record_recovery(device_name="PC-01"))
+        self.assertFalse(ctrl.degraded)
+        self.assertEqual(len(events), 0)
+
+        # Two consecutive failures trigger Telegram alert
+        self.assertFalse(ctrl.record_failure(reason, device_name="PC-01", now_ts=950.0))
         self.assertTrue(ctrl.record_failure(reason, device_name="PC-01", now_ts=1000.0))
         self.assertTrue(ctrl.degraded)
         self.assertEqual(len(events), 1)
@@ -51,7 +60,7 @@ class TestOrcaAdoption(unittest.TestCase):
         self.assertTrue(ctrl.record_failure(reason, device_name="PC-01", now_ts=1700.0))
         self.assertEqual(len(events), 2)
 
-        # Recovery sends DONE notification and clears degraded flag
+        # Recovery sends DONE notification and clears degraded flag, but keeps cooldown
         self.assertTrue(ctrl.record_recovery(device_name="PC-01"))
         self.assertFalse(ctrl.degraded)
         self.assertEqual(len(events), 3)

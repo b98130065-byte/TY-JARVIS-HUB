@@ -2782,7 +2782,7 @@ def _is_google_tasks_access_error(exc):
 class GoogleTasksResilienceController:
     """Orca-style bridge decoupling: keep Telegram Hub alive when Google Tasks is degraded."""
 
-    def __init__(self, cooldown_sec=None, notifier=None):
+    def __init__(self, cooldown_sec=None, min_failures_to_alert=2, notifier=None):
         if cooldown_sec is None:
             raw = os.environ.get("TASKS_ALERT_COOLDOWN_SEC", "1800").strip()
             try:
@@ -2790,8 +2790,10 @@ class GoogleTasksResilienceController:
             except ValueError:
                 cooldown_sec = 1800
         self.cooldown_sec = int(cooldown_sec)
+        self.min_failures_to_alert = max(1, int(min_failures_to_alert))
         self.notifier = notifier or _notify_telegram_task_event
         self.degraded = False
+        self.alerted_degraded = False
         self.last_alert_ts = None
         self.last_reason = ""
         self.consecutive_failures = 0
@@ -2801,12 +2803,15 @@ class GoogleTasksResilienceController:
         self.degraded = True
         self.consecutive_failures += 1
         self.last_reason = clean(str(reason or "Google Tasks unavailable"))[:160]
+        if self.consecutive_failures < self.min_failures_to_alert:
+            return False
         should_notify = (
             self.last_alert_ts is None
             or (now - self.last_alert_ts) >= self.cooldown_sec
         )
         if should_notify:
             self.last_alert_ts = now
+            self.alerted_degraded = True
             self.notifier(
                 status="ERROR",
                 agent="GOOGLE_TASKS",
@@ -2824,10 +2829,13 @@ class GoogleTasksResilienceController:
         if not self.degraded:
             return False
         prev_reason = self.last_reason
+        was_alerted = self.alerted_degraded
         self.degraded = False
+        self.alerted_degraded = False
         self.consecutive_failures = 0
         self.last_reason = ""
-        self.last_alert_ts = None
+        if not was_alerted:
+            return False
         self.notifier(
             status="DONE",
             agent="GOOGLE_TASKS",
