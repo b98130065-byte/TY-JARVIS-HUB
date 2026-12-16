@@ -592,7 +592,7 @@ def send_heartbeat(
     if safe_notes is not None:
         body["notes"] = safe_notes
 
-    existing = None
+    candidates = []
     for item in pages(
         svc.tasks().list,
         tasklist=target_list_id,
@@ -601,11 +601,12 @@ def send_heartbeat(
         showHidden=False,
         maxResults=100,
     ):
-        if (item.get("title") or "").startswith(prefix):
-            existing = item
-            break
+        if (item.get("title") or "").startswith(prefix) and item.get("id"):
+            candidates.append(item)
+            if len(candidates) >= 5:
+                break
 
-    if existing and existing.get("id"):
+    for existing in candidates:
         try:
             return svc.tasks().patch(
                 tasklist=target_list_id, task=existing["id"], body=body
@@ -888,7 +889,7 @@ def publish_device_digest(
         "notes": format_digest_notes(data),
     }
 
-    existing = None
+    candidates = []
     for item in pages(
         svc.tasks().list,
         tasklist=target_list_id,
@@ -897,11 +898,12 @@ def publish_device_digest(
         showHidden=False,
         maxResults=100,
     ):
-        if (item.get("title") or "").startswith(prefix):
-            existing = item
-            break
+        if (item.get("title") or "").startswith(prefix) and item.get("id"):
+            candidates.append(item)
+            if len(candidates) >= 5:
+                break
 
-    if existing and existing.get("id"):
+    for existing in candidates:
         try:
             return svc.tasks().patch(
                 tasklist=target_list_id, task=existing["id"], body=body
