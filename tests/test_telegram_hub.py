@@ -159,9 +159,9 @@ class TestTelegramWhitelistAndRouting(unittest.TestCase):
         ]:
             dec = telegram_hub.route_message(sample)
             self.assertEqual(dec["device"], "PC-02", sample)
-            self.assertEqual(dec["agent"], "Codex", sample)
+            self.assertEqual(dec["agent"], "Antigravity", sample)
             self.assertEqual(dec["matched_keyword"], kw, sample)
-            self.assertTrue(dec["inbox_title"].startswith("[PC-02 | Codex] "), sample)
+            self.assertTrue(dec["inbox_title"].startswith("[PC-02 | Antigravity] "), sample)
 
         # Fallback: unmatched text -> PC-01 | Antigravity
         fb = telegram_hub.route_message("幫我整理今天下午會議紀錄")
@@ -196,9 +196,9 @@ class TestTelegramWhitelistAndRouting(unittest.TestCase):
         ]:
             dec = telegram_hub.route_message(sample)
             self.assertEqual(dec["device"], "PC-02", sample)
-            self.assertEqual(dec["agent"], "Codex", sample)
+            self.assertEqual(dec["agent"], "Antigravity", sample)
             self.assertEqual(dec["task_text"], expected_text, sample)
-            self.assertEqual(dec["inbox_title"], f"[PC-02 | Codex] {expected_text}", sample)
+            self.assertEqual(dec["inbox_title"], f"[PC-02 | Antigravity] {expected_text}", sample)
 
         # Chinese machine override for PC-01
         d_ov1 = telegram_hub.route_message("給01 用 ezdxf 調整夾具渲染圖")
@@ -231,8 +231,8 @@ class TestTelegramWhitelistAndRouting(unittest.TestCase):
         # Full @PC02 / @PC01 compatibility
         d4 = telegram_hub.route_message("@PC02 繪製 BIPV 3D 結構圖")
         self.assertEqual(d4["device"], "PC-02")
-        self.assertEqual(d4["agent"], "Codex")
-        self.assertEqual(d4["inbox_title"], "[PC-02 | Codex] 繪製 BIPV 3D 結構圖")
+        self.assertEqual(d4["agent"], "Antigravity")
+        self.assertEqual(d4["inbox_title"], "[PC-02 | Antigravity] 繪製 BIPV 3D 結構圖")
 
         d5 = telegram_hub.route_message("@PC01 CODEX: 整理單元測試")
         self.assertEqual(d5["device"], "PC-01")
@@ -699,7 +699,7 @@ class TestTelegramNotificationsAndWorkerIntegration(unittest.TestCase):
             svc = FakeGoogleTasksService(["JARVIS_INBOX"])
             dec = telegram_hub.route_message("檢查 EMS 電表數據收集腳本")
             self.assertEqual(dec["device"], "PC-02")
-            self.assertEqual(dec["agent"], "Codex")
+            self.assertEqual(dec["agent"], "Antigravity")
             created = telegram_hub.default_enqueue_to_google_tasks(dec, "檢查 EMS 電表數據收集腳本", svc=svc)
             own = remote_worker.resolve_task_ownership(created, device_name="PC-02")
             self.assertTrue(own["owned"])

@@ -25,7 +25,7 @@
     },
     "PC-02": {
       "project_dir": "C:\\Projects\\EMS_System_Project",
-      "default_engine": "Codex"
+      "default_engine": "Antigravity"
     }
   },
   "agent_aliases": {
@@ -66,7 +66,7 @@
     },
     {
       "id": "ems_data_processing",
-      "description": "EMS 能源管理系統、數據採集與資料處理任務 → PC-02 | Codex",
+      "description": "EMS 能源管理系統、數據採集與資料處理任務 → PC-02 | Antigravity（額度不足或人工指定時切換 Codex）",
       "project_dir": "C:\\Projects\\EMS_System_Project",
       "keywords": [
         "EMS",
@@ -88,7 +88,7 @@
         "分析"
       ],
       "device": "PC-02",
-      "agent": "Codex"
+      "agent": "Antigravity"
     }
   ],
   "default": {

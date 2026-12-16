@@ -89,7 +89,7 @@ DEFAULT_RULES = {
         },
         "PC-02": {
             "project_dir": r"C:\Projects\EMS_System_Project",
-            "default_engine": "Codex",
+            "default_engine": "Antigravity",
         },
     },
     "agent_aliases": {
@@ -150,7 +150,7 @@ DEFAULT_RULES = {
                 "分析",
             ],
             "device": "PC-02",
-            "agent": "Codex",
+            "agent": "Antigravity",
         },
     ],
     "default": {
