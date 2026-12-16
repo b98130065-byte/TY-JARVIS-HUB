@@ -20,10 +20,12 @@ import time
 import unicodedata
 
 import antigravity_bridge
+import cli_runner
 import codexhost_bridge
 import complexity_router
 import status_reporter
 import telegram_hub
+import worktree_manager
 
 
 ROOT = Path(__file__).resolve().parent
@@ -838,10 +840,24 @@ def get_sandbox_eval_dir(rules_path=None):
     return base.resolve()
 
 
-def prepare_workspace(task_text, project_dir, sandbox_dir=None, runner=None):
+def prepare_workspace(task_text, project_dir, sandbox_dir=None, runner=None, task_id=None, use_worktree=None):
     url = extract_github_url(task_text)
     if not url:
-        return Path(project_dir) if project_dir is not None else None
+        resolved = Path(project_dir) if project_dir is not None else None
+        want_wt = (
+            worktree_manager.is_worktree_isolation_enabled()
+            if use_worktree is None
+            else bool(use_worktree)
+        )
+        if want_wt and resolved is not None and exec_mode() == "write" and worktree_manager.is_git_repo(resolved):
+            meta = _CURRENT_TASK_META.get()
+            effective_tid = task_id or (meta.get("task_id") if isinstance(meta, dict) else None) or "task"
+            handle = worktree_manager.create_task_worktree(resolved, effective_tid, runner=runner)
+            if isinstance(meta, dict):
+                meta["worktree_handle"] = handle
+                meta["worktree_branch"] = handle.branch_name
+            return handle.worktree_path
+        return resolved
     repo_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", url.rstrip("/").split("/")[-1]).strip("._") or "repo"
     base_sandbox = Path(sandbox_dir).resolve() if sandbox_dir is not None else get_sandbox_eval_dir()
     base_sandbox.mkdir(parents=True, exist_ok=True)
@@ -1644,9 +1660,16 @@ def connect():
     from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request
     from googleapiclient.discovery import build
-    creds = Credentials.from_authorized_user_file(str(ROOT / "token.json"), SCOPES)
+    token_path = ROOT / "token.json"
+    creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
     if creds.expired and creds.refresh_token:
         creds.refresh(Request())
+        try:
+            tmp = token_path.with_suffix(".json.tmp")
+            tmp.write_text(creds.to_json(), encoding="utf-8")
+            tmp.replace(token_path)
+        except OSError:
+            pass
     if not creds.valid:
         raise Review("Google authorization required")
     svc = build("tasks", "v1", credentials=creds, cache_discovery=False)
@@ -2739,6 +2762,83 @@ def _run_task_in_background(db_path, list_id, task, device_name):
         process(worker_db, worker_api, list_id, live, device_name=device_name)
 
 
+def _is_google_tasks_access_error(exc):
+    code = getattr(getattr(exc, "resp", None), "status", None)
+    if code in (401, 403):
+        return True, f"Google Tasks HTTP {code}"
+    if isinstance(exc, Review) and str(exc) in {
+        "Google Tasks access blocked",
+        "Google authorization required",
+    }:
+        return True, str(exc)
+    if isinstance(exc, FileNotFoundError) and "token.json" in str(exc):
+        return True, "token.json missing"
+    exc_name = type(exc).__name__
+    if exc_name in {"RefreshError", "DefaultCredentialsError"}:
+        return True, f"Google OAuth {exc_name}"
+    return False, ""
+
+
+class GoogleTasksResilienceController:
+    """Orca-style bridge decoupling: keep Telegram Hub alive when Google Tasks is degraded."""
+
+    def __init__(self, cooldown_sec=None, notifier=None):
+        if cooldown_sec is None:
+            raw = os.environ.get("TASKS_ALERT_COOLDOWN_SEC", "1800").strip()
+            try:
+                cooldown_sec = max(60, int(raw))
+            except ValueError:
+                cooldown_sec = 1800
+        self.cooldown_sec = int(cooldown_sec)
+        self.notifier = notifier or _notify_telegram_task_event
+        self.degraded = False
+        self.last_alert_ts = None
+        self.last_reason = ""
+        self.consecutive_failures = 0
+
+    def record_failure(self, reason, device_name=None, now_ts=None):
+        now = time.monotonic() if now_ts is None else now_ts
+        self.degraded = True
+        self.consecutive_failures += 1
+        self.last_reason = clean(str(reason or "Google Tasks unavailable"))[:160]
+        should_notify = (
+            self.last_alert_ts is None
+            or (now - self.last_alert_ts) >= self.cooldown_sec
+        )
+        if should_notify:
+            self.last_alert_ts = now
+            self.notifier(
+                status="ERROR",
+                agent="GOOGLE_TASKS",
+                task_name="Google Tasks 連線降級（Telegram 維持運作）",
+                notes=(
+                    f"原因：{self.last_reason}。"
+                    "Telegram 指令監聽與自動 Git 同步維持在線，將定期自動重試恢復連線。"
+                ),
+                device_name=device_name,
+            )
+            return True
+        return False
+
+    def record_recovery(self, device_name=None):
+        if not self.degraded:
+            return False
+        prev_reason = self.last_reason
+        self.degraded = False
+        self.consecutive_failures = 0
+        self.last_reason = ""
+        self.last_alert_ts = None
+        self.notifier(
+            status="DONE",
+            agent="GOOGLE_TASKS",
+            task_name="Google Tasks 已恢復連線",
+            pct=100,
+            notes=f"已自降級模式恢復正常輪詢（先前原因：{prev_reason or '連線中斷'}）",
+            device_name=device_name,
+        )
+        return True
+
+
 def main():
     status_reporter._configure_stdio()
     p = argparse.ArgumentParser()
@@ -2765,7 +2865,6 @@ def main():
         schema(db)
         db.execute("UPDATE jobs SET state='REVIEW' WHERE state='RUNNING'")
         db.commit()
-        svc = connect()
         device_name = task_worker_device()
         status_list_name = status_reporter.get_status_list_name()
         hb_interval = status_reporter.get_heartbeat_interval()
@@ -2775,37 +2874,30 @@ def main():
         last_git_sync_ts = time.monotonic()
         delay = POLL
         bg = BackgroundTaskManager()
+        tasks_resilience = GoogleTasksResilienceController()
         tg_hub = None
         if not a.once:
             try:
                 tg_hub = maybe_start_telegram_hub(device_name=device_name)
             except Exception as tg_exc:
                 print(f"telegram hub start skipped ({type(tg_exc).__name__})", flush=True)
+        svc = None
+        list_id = None
         try:
             startup_delay = 15
-            list_id = None
-            while list_id is None:
-                try:
-                    matches = [x for x in pages(svc.tasklists().list, maxResults=100) if x.get("title") == "JARVIS_INBOX"]
-                    if len(matches) != 1:
-                        raise Review("expected exactly one JARVIS_INBOX")
-                    list_id = matches[0]["id"]
-                except Review:
-                    raise
-                except Exception as init_exc:
-                    if a.once:
-                        raise
-                    init_code = getattr(getattr(init_exc, "resp", None), "status", None)
-                    if init_code in (401, 403):
-                        raise Review("Google Tasks access blocked") from None
-                    print(
-                        f"startup inbox lookup paused {startup_delay}s ({type(init_exc).__name__}, status={init_code})",
-                        flush=True,
-                    )
-                    time.sleep(startup_delay)
-                    startup_delay = min(300, startup_delay * 2)
             while True:
                 try:
+                    if svc is None:
+                        svc = connect()
+                    if list_id is None:
+                        matches = [
+                            x for x in pages(svc.tasklists().list, maxResults=100)
+                            if x.get("title") == "JARVIS_INBOX"
+                        ]
+                        if len(matches) != 1:
+                            raise Review("expected exactly one JARVIS_INBOX")
+                        list_id = matches[0]["id"]
+                        startup_delay = 15
                     reaped_count = bg.reap()
                     if reaped_count > 0:
                         try:
@@ -2847,39 +2939,56 @@ def main():
                         executor=bg,
                         worker_runner=lambda t: _run_task_in_background(db_path, list_id, t, device_name),
                     )
-                    if not a.once:
-                        last_git_sync_ts, sync_res = maybe_auto_git_sync(
-                            last_git_sync_ts,
-                            interval_sec=git_sync_interval,
-                            repo_root=ROOT,
-                            active_task_count=bg.active_count(),
-                        )
-                        if sync_res.get("updated"):
-                            old_r = sync_res.get("old_rev", "")
-                            new_r = sync_res.get("new_rev", "")
-                            print(
-                                f"AUTO GIT SYNC OK ({device_name}): {old_r} -> {new_r}; reloading worker",
-                                flush=True,
-                            )
-                            _notify_telegram_task_event(
-                                status="DONE",
-                                agent="GIT_SYNC",
-                                task_name=f"自動同步 main ({old_r}→{new_r})",
-                                pct=100,
-                                notes="已自動拉取 GitHub 最新版本並重新載入背景服務",
-                                device_name=device_name,
-                            )
-                            should_restart = True
-                            break
+                    tasks_resilience.record_recovery(device_name=device_name)
                     delay = POLL
                 except Exception as exc:
                     if a.once:
+                        is_blocked, _ = _is_google_tasks_access_error(exc)
+                        if is_blocked and not isinstance(exc, Review):
+                            raise Review("Google Tasks access blocked") from None
                         raise
-                    code = getattr(getattr(exc, "resp", None), "status", None)
-                    if code in (401, 403):
-                        raise Review("Google Tasks access blocked") from None
-                    delay = min(300, delay * 2)
-                    print(f"poll paused {delay}s ({type(exc).__name__})", flush=True)
+                    if isinstance(exc, Review) and str(exc) == "expected exactly one JARVIS_INBOX":
+                        raise
+                    is_blocked, reason = _is_google_tasks_access_error(exc)
+                    if is_blocked:
+                        svc = None
+                        list_id = None
+                        status_list_id = None
+                        tasks_resilience.record_failure(reason, device_name=device_name)
+                        delay = min(300, max(60, startup_delay))
+                        startup_delay = min(300, startup_delay * 2)
+                        print(
+                            f"google tasks degraded ({reason}); telegram hub stays online, retry in {delay}s",
+                            flush=True,
+                        )
+                    else:
+                        delay = min(300, delay * 2)
+                        print(f"poll paused {delay}s ({type(exc).__name__})", flush=True)
+
+                if not a.once:
+                    last_git_sync_ts, sync_res = maybe_auto_git_sync(
+                        last_git_sync_ts,
+                        interval_sec=git_sync_interval,
+                        repo_root=ROOT,
+                        active_task_count=bg.active_count(),
+                    )
+                    if sync_res.get("updated"):
+                        old_r = sync_res.get("old_rev", "")
+                        new_r = sync_res.get("new_rev", "")
+                        print(
+                            f"AUTO GIT SYNC OK ({device_name}): {old_r} -> {new_r}; reloading worker",
+                            flush=True,
+                        )
+                        _notify_telegram_task_event(
+                            status="DONE",
+                            agent="GIT_SYNC",
+                            task_name=f"自動同步 main ({old_r}→{new_r})",
+                            pct=100,
+                            notes="已自動拉取 GitHub 最新版本並重新載入背景服務",
+                            device_name=device_name,
+                        )
+                        should_restart = True
+                        break
                 if a.once:
                     bg.wait_all()
                     break

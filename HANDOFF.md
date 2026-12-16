@@ -21,5 +21,27 @@
   - `C:\TY_JARVIS\.venv\Scripts\python.exe remote_worker.py --self-test`：全部 PASS。
   - PowerShell AST 檢查 `start_litellm.ps1`：0 語法錯誤。
 - 待處理事項與交接位置：
-  - 本機專案目錄 `C:\TY_JARVIS`（分支 `main`，基於 `bacf5b5`），尚未執行 `git commit` / `git push`，待使用者確認摘要後提交並推送至 `origin/main`。
+  - 本機專案目錄 `C:\TY_JARVIS`（分支 `main`），已提交並推送至 `origin/main`。
   - 另一台主機同步後如需啟用可選通道，可於本機 `.env` 補上非敏感項目（`ENABLE_COMPLEXITY_ROUTER=true`、`JARVIS_GEMINI_EXE`、`ENABLE_LITELLM_ROUTER`、`LITELLM_BASE_URL`）。
+
+## Orca 架構導入與上游追蹤（Telegram 解耦、Worktree 隔離、統一 CLI Runner）
+
+- 修改摘要：
+  - **解耦 Telegram Hub 與 Google Tasks 輪詢（[remote_worker.py](file:///c:/TY_JARVIS/remote_worker.py)）**：
+    - `--live` 模式改為先啟動 `TelegramCommandHub` 再連線 Google Tasks；遇到 HTTP 401/403 或 OAuth 失效時不再退出整個 Worker（不再中斷 Telegram 監聽），改以 `GoogleTasksResilienceController` 進入降級待命模式，發送限頻 Telegram 告警（預設冷卻 `TASKS_ALERT_COOLDOWN_SEC=1800` 秒）、維持自動 Git 同步，並定期重試至恢復後主動通知。
+    - `connect()` 刷新 OAuth token 後原子寫回 `token.json`，減少重啟反覆刷新。
+  - **Orca 式 Git Worktree 任務隔離（[worktree_manager.py](file:///c:/TY_JARVIS/worktree_manager.py)）**：
+    - 提供 `create_task_worktree` / `summarize_worktree_changes` / `cleanup_task_worktree` / `list_task_worktrees` / `prune_stale_worktrees`，並整合至 `remote_worker.prepare_workspace()`（由 `ENABLE_WORKTREE_ISOLATION=true` 或 `routing_rules.json` 的 `worktree_isolation.enabled` 控制），避免寫入類任務污染主工作目錄而卡住雙機自動 `git pull`。
+  - **統一 CLI Runner 抽象層（[cli_runner.py](file:///c:/TY_JARVIS/cli_runner.py)）**：
+    - 集中管理 `ANTIGRAVITY` / `CODEX` / `GEMINI` / `CLAUDE` 的指令建構、環境變數白名單過濾與錯誤分類（`quota_429`、`http_400`、`cli_denial`、`cli_failure`）。
+  - **Orca 上游更新解析工具（[orca_upstream_sync.py](file:///c:/TY_JARVIS/orca_upstream_sync.py)）**：
+    - 追蹤 `stablyai/orca` 與 `stablyai/orca-community-plugins` 的最新 commit 與 release，比對 `WORKSPACE/orca_upstream_state.json`，自動評分對 `TY-JARVIS-HUB` 各模組的效益（`HIGH`/`MEDIUM`/`LOW`），輸出 `WORKSPACE/orca_upstream_report.md` 並支援 `--notify-telegram` 推播摘要。
+  - 同步更新 `.env.example` 與 `routing_rules.json` 非敏感範本項目。
+- 實際執行驗證：
+  - `python -m unittest tests/test_orca_adoption.py -v`：4/4 全部通過。
+  - `python remote_worker.py --self-test`：全部 PASS。
+  - `python -m unittest discover -s tests -v`：執行完整 74 項測試確認。
+- 另一台主機 `.env` 可選補充項目（非敏感）：
+  - `TASKS_ALERT_COOLDOWN_SEC=1800`
+  - `ENABLE_WORKTREE_ISOLATION=false`（如需啟用改為 `true`）
+  - `ORCA_UPSTREAM_REPOS="stablyai/orca,stablyai/orca-community-plugins"`

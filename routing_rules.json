@@ -137,5 +137,8 @@
     "quota_fallback": {
       "jarvis-deep": "jarvis-fast"
     }
+  },
+  "worktree_isolation": {
+    "enabled": false
   }
 }
