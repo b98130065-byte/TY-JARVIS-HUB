@@ -56,3 +56,15 @@
   - `E:\TY_JARVIS\.venv\Scripts\python.exe remote_worker.py --self-test`：全部 PASS。
 - 交接位置：
   - 已提交並推送至 `origin/main`（不需額外設定 `.env` 變數，PC-01 將自動拉取並套用）。
+
+## 輪詢間隔調整為 1 小時 (3600s) 與 OAuth 治本說明
+
+- 修改摘要：
+  - `remote_worker.py`：`POLL` 預設值調整為 `3600` 秒，並新增 `poll_interval_sec()` 讀取 `.env` 的 `POLL_INTERVAL_SEC`（預設 `3600`）。
+  - 主迴圈改以 `next_poll_ts` 控制 Google Tasks 輪詢與心跳頻率，睡眠改為短週期（最長 30 秒），確保自動 Git 同步（120 秒）與背景任務回收不會因 1 小時輪詢間隔而被阻塞。
+  - `.env.example` 同步更新 `HEARTBEAT_INTERVAL_SEC=3600`、`POLL_INTERVAL_SEC=3600`。
+- 實際執行驗證：
+  - `E:\TY_JARVIS\.venv\Scripts\python.exe -m unittest discover -s tests -v`：76/76 全部通過。
+  - `E:\TY_JARVIS\.venv\Scripts\python.exe remote_worker.py --self-test`：全部 PASS。
+- 待處理事項：
+  - 使用者需於 Google Cloud Console「OAuth 同意畫面」切換為「正式環境（In production）」以根除 7 天過期，並在過期主機執行 `remote_worker.py --authorize` 產生新 `token.json`。

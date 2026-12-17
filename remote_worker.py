@@ -36,7 +36,7 @@ ACTIVE_TASKS = WORK / "active_tasks.json"
 APPROVALS = WORK / "approvals.json"
 WORKSPACE_MD = WORK / "WORKSPACE.md"
 SCOPES = ["https://www.googleapis.com/auth/tasks"]
-POLL = 5
+POLL = 3600
 NOTE_LIMIT = 2500
 REVIEW_RETRIES = 2
 RESULT_MARKER = "【TY JARVIS 執行摘要】"
@@ -481,6 +481,14 @@ def auto_git_sync_interval():
         return max(15, int(raw))
     except ValueError:
         return 120
+
+
+def poll_interval_sec():
+    raw = os.environ.get("POLL_INTERVAL_SEC", str(POLL)).strip()
+    try:
+        return max(5, int(raw))
+    except ValueError:
+        return POLL
 
 
 def _resolve_git_exe():
@@ -2904,15 +2912,17 @@ def main():
         status_list_name = status_reporter.get_status_list_name()
         hb_interval = status_reporter.get_heartbeat_interval()
         git_sync_interval = auto_git_sync_interval()
+        base_poll_sec = poll_interval_sec()
         status_list_id = None
         last_heartbeat_ts = None
         last_git_sync_ts = time.monotonic()
-        delay = POLL
+        delay = base_poll_sec
+        next_poll_ts = 0.0
         bg = BackgroundTaskManager()
         tasks_resilience = GoogleTasksResilienceController()
         tg_hub = None
         if not a.once:
-            worker_log(f"worker started (device={device_name}, pid={os.getpid()}, poll={POLL}s, git_sync={git_sync_interval}s)")
+            worker_log(f"worker started (device={device_name}, pid={os.getpid()}, poll={base_poll_sec}s, git_sync={git_sync_interval}s)")
             try:
                 tg_hub = maybe_start_telegram_hub(device_name=device_name)
             except Exception as tg_exc:
@@ -2924,87 +2934,92 @@ def main():
         try:
             startup_delay = 15
             while True:
-                try:
-                    if svc is None:
-                        svc = connect()
-                    if list_id is None:
-                        matches = [
-                            x for x in pages(svc.tasklists().list, maxResults=100)
-                            if x.get("title") == "JARVIS_INBOX"
-                        ]
-                        if len(matches) != 1:
-                            raise Review("expected exactly one JARVIS_INBOX")
-                        list_id = matches[0]["id"]
-                        startup_delay = 15
-                    reaped_count = bg.reap()
-                    if reaped_count > 0:
-                        try:
-                            status_list_id = status_list_id or status_reporter.ensure_status_list(
-                                svc, list_name=status_list_name, create_if_missing=True
-                            )
-                            status_reporter.publish_device_digest(
-                                svc, list_id=status_list_id, device_name=device_name
-                            )
-                        except Exception:
-                            pass
+                now_mono = time.monotonic()
+                if a.once or now_mono >= next_poll_ts:
                     try:
-                        status_list_id, last_heartbeat_ts, hb_sent = maybe_send_heartbeat(
-                            svc,
-                            status_list_id,
-                            last_heartbeat_ts,
-                            hb_interval,
-                            device_name=device_name,
-                            status_list_name=status_list_name,
-                        )
-                        if hb_sent:
-                            status_reporter.publish_device_digest(
-                                svc, list_id=status_list_id, device_name=device_name
+                        if svc is None:
+                            svc = connect()
+                        if list_id is None:
+                            matches = [
+                                x for x in pages(svc.tasklists().list, maxResults=100)
+                                if x.get("title") == "JARVIS_INBOX"
+                            ]
+                            if len(matches) != 1:
+                                raise Review("expected exactly one JARVIS_INBOX")
+                            list_id = matches[0]["id"]
+                            startup_delay = 15
+                        reaped_count = bg.reap()
+                        if reaped_count > 0:
+                            try:
+                                status_list_id = status_list_id or status_reporter.ensure_status_list(
+                                    svc, list_name=status_list_name, create_if_missing=True
+                                )
+                                status_reporter.publish_device_digest(
+                                    svc, list_id=status_list_id, device_name=device_name
+                                )
+                            except Exception:
+                                pass
+                        try:
+                            status_list_id, last_heartbeat_ts, hb_sent = maybe_send_heartbeat(
+                                svc,
+                                status_list_id,
+                                last_heartbeat_ts,
+                                hb_interval,
+                                device_name=device_name,
+                                status_list_name=status_list_name,
                             )
-                    except Exception as hb_exc:
-                        hb_code = getattr(getattr(hb_exc, "resp", None), "status", None)
-                        if hb_code == 401:
+                            if hb_sent:
+                                status_reporter.publish_device_digest(
+                                    svc, list_id=status_list_id, device_name=device_name
+                                )
+                        except Exception as hb_exc:
+                            hb_code = getattr(getattr(hb_exc, "resp", None), "status", None)
+                            if hb_code == 401:
+                                raise
+                            msg = f"heartbeat skipped ({type(hb_exc).__name__}, status={hb_code})"
+                            print(msg, flush=True)
+                            worker_log(msg)
+                        reconcile(db, svc.tasks(), list_id, executor=bg, device_name=device_name)
+                        pending = list(pages(svc.tasks().list, tasklist=list_id, showCompleted=False,
+                                             showDeleted=False, showHidden=False, maxResults=100))
+                        poll_inbox(
+                            db,
+                            svc.tasks(),
+                            list_id,
+                            pending,
+                            device_name=device_name,
+                            executor=bg,
+                            worker_runner=lambda t: _run_task_in_background(db_path, list_id, t, device_name),
+                        )
+                        tasks_resilience.record_recovery(device_name=device_name)
+                        delay = base_poll_sec
+                    except Exception as exc:
+                        if a.once:
+                            is_blocked, _ = _is_google_tasks_access_error(exc)
+                            if is_blocked and not isinstance(exc, Review):
+                                raise Review("Google Tasks access blocked") from None
                             raise
-                        msg = f"heartbeat skipped ({type(hb_exc).__name__}, status={hb_code})"
-                        print(msg, flush=True)
-                        worker_log(msg)
-                    reconcile(db, svc.tasks(), list_id, executor=bg, device_name=device_name)
-                    pending = list(pages(svc.tasks().list, tasklist=list_id, showCompleted=False,
-                                         showDeleted=False, showHidden=False, maxResults=100))
-                    poll_inbox(
-                        db,
-                        svc.tasks(),
-                        list_id,
-                        pending,
-                        device_name=device_name,
-                        executor=bg,
-                        worker_runner=lambda t: _run_task_in_background(db_path, list_id, t, device_name),
-                    )
-                    tasks_resilience.record_recovery(device_name=device_name)
-                    delay = POLL
-                except Exception as exc:
-                    if a.once:
-                        is_blocked, _ = _is_google_tasks_access_error(exc)
-                        if is_blocked and not isinstance(exc, Review):
-                            raise Review("Google Tasks access blocked") from None
-                        raise
-                    if isinstance(exc, Review) and str(exc) == "expected exactly one JARVIS_INBOX":
-                        raise
-                    is_blocked, reason = _is_google_tasks_access_error(exc)
-                    if is_blocked:
-                        svc = None
-                        list_id = None
-                        status_list_id = None
-                        tasks_resilience.record_failure(reason, device_name=device_name)
-                        delay = min(300, max(60, startup_delay))
-                        startup_delay = min(300, startup_delay * 2)
-                        msg = f"google tasks degraded ({reason}); telegram hub stays online, retry in {delay}s"
-                        print(msg, flush=True)
-                        worker_log(msg)
-                    else:
-                        delay = min(300, delay * 2)
-                        msg = f"poll paused {delay}s ({type(exc).__name__}: {exc})"
-                        print(f"poll paused {delay}s ({type(exc).__name__})", flush=True)
-                        worker_log(msg)
+                        if isinstance(exc, Review) and str(exc) == "expected exactly one JARVIS_INBOX":
+                            raise
+                        is_blocked, reason = _is_google_tasks_access_error(exc)
+                        if is_blocked:
+                            svc = None
+                            list_id = None
+                            status_list_id = None
+                            tasks_resilience.record_failure(reason, device_name=device_name)
+                            delay = min(300, max(60, startup_delay))
+                            startup_delay = min(300, startup_delay * 2)
+                            msg = f"google tasks degraded ({reason}); telegram hub stays online, retry in {delay}s"
+                            print(msg, flush=True)
+                            worker_log(msg)
+                        else:
+                            delay = min(max(300, base_poll_sec), max(60, delay * 2 if delay < 300 else delay))
+                            msg = f"poll paused {delay}s ({type(exc).__name__}: {exc})"
+                            print(f"poll paused {delay}s ({type(exc).__name__})", flush=True)
+                            worker_log(msg)
+                    next_poll_ts = time.monotonic() + delay
+                else:
+                    bg.reap()
 
                 if not a.once:
                     last_git_sync_ts, sync_res = maybe_auto_git_sync(
@@ -3032,7 +3047,8 @@ def main():
                 if a.once:
                     bg.wait_all()
                     break
-                time.sleep(delay)
+                remaining_poll = max(1.0, next_poll_ts - time.monotonic())
+                time.sleep(min(30.0, float(git_sync_interval), remaining_poll))
         finally:
             if tg_hub is not None:
                 tg_hub.stop()
