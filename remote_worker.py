@@ -1651,6 +1651,7 @@ def dispatch(which, intent, p, target_files=None):
     if (
         tier_info is not None
         and tier_info.get("tier") == "fast"
+        and tier_info.get("channel") == "gemini_cli"
         and which in {"ANTIGRAVITY", "CODEX"}
         and is_gemini_fast_channel_configured()
     ):

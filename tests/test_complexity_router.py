@@ -70,9 +70,9 @@ class TestComplexityRouter(unittest.TestCase):
                 res = complexity_router.classify_task(text)
                 self.assertEqual(res["tier"], "fast")
                 self.assertEqual(res["prefix"], "[FAST]")
-                self.assertEqual(res["channel"], "gemini_cli")
-                self.assertEqual(res["cli"], "gemini")
-                self.assertEqual(res["gemini_model"], "gemini-2.5-flash")
+                self.assertEqual(res["channel"], "agy_or_codex")
+                self.assertEqual(res["cli"], "agy")
+                self.assertEqual(res["fallback_cli"], "codex")
                 self.assertEqual(res["litellm_model"], "jarvis-fast")
                 self.assertEqual(res["antigravity_model"], "flash")
 
@@ -139,23 +139,32 @@ class TestComplexityRouter(unittest.TestCase):
                 def communicate(self, input=None, timeout=None):
                     return ("HANDOFF 摘要完成", "")
 
-            # 1) Fast task with JARVIS_GEMINI_EXE routes to low-cost gemini -p channel
+            # 1) Fast task routes to Antigravity bridge with model='flash' (bypasses deprecated gemini CLI)
+            fast_models = []
+
+            def fake_fast_bridge(**kwargs):
+                fast_models.append(kwargs.get("model"))
+                return "HANDOFF 摘要完成"
+
             with patch.dict(
                 os.environ,
                 {
                     "JARVIS_ISOLATION_VERIFIED": "1",
+                    "ENABLE_ANTIGRAVITY_BRIDGE": "true",
                     "JARVIS_GEMINI_EXE": str(fake_gemini),
                     "ENABLE_COMPLEXITY_ROUTER": "true",
                     "DEFAULT_PROJECT_DIR": "",
                 },
-            ), patch("subprocess.Popen", FakeGeminiPopen):
+            ), patch.object(
+                antigravity_bridge, "is_antigravity_bridge_available", return_value=True
+            ), patch.object(
+                antigravity_bridge, "dispatch_to_antigravity_conversation", side_effect=fake_fast_bridge
+            ):
                 engine, out = remote_worker.dispatch("ANTIGRAVITY", "請讀取 HANDOFF.md", job_p)
 
-            self.assertEqual(engine, "GEMINI")
+            self.assertEqual(engine, "ANTIGRAVITY")
             self.assertEqual(out, "HANDOFF 摘要完成")
-            self.assertEqual(captured_cmd["cmd"][0], str(fake_gemini.resolve()))
-            self.assertIn("-p", captured_cmd["cmd"])
-            self.assertIn("gemini-2.5-flash", captured_cmd["cmd"])
+            self.assertEqual(fast_models, ["flash"])
 
             # 2) Deep task uses Antigravity bridge with model='pro' and downgrades to 'flash' on 429
             bridge_models = []

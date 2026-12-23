@@ -115,10 +115,10 @@
     "tiers": {
       "fast": {
         "prefix": "[FAST]",
-        "channel": "gemini_cli",
-        "cli": "gemini",
+        "channel": "agy_or_codex",
+        "cli": "agy",
         "cli_args": ["-p"],
-        "fallback_cli": "agy",
+        "fallback_cli": "codex",
         "litellm_model": "jarvis-fast",
         "gemini_model": "gemini-2.5-flash",
         "antigravity_model": "flash"
