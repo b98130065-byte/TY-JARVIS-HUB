@@ -1,8 +1,15 @@
 credentials.json
+credentials*.json*
 remote_worker.py.bak
 remote_worker.py.bak.*
 token.json
+token.json.*
+token*.json*
+oauth_creds*.json*
 .env
+.env.*
+!.env.example
+*.bak
 active_tasks.json
 __pycache__/
 .venv/
