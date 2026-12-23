@@ -68,3 +68,14 @@
   - `E:\TY_JARVIS\.venv\Scripts\python.exe remote_worker.py --self-test`：全部 PASS。
 - 待處理事項：
   - 使用者需於 Google Cloud Console「OAuth 同意畫面」切換為「正式環境（In production）」以根除 7 天過期，並在過期主機執行 `remote_worker.py --authorize` 產生新 `token.json`。
+
+## PC-02 部署腳本同步與備份檔忽略規則（2026-12-23）
+
+- 修改摘要：
+  - 納入 PC-02 本機部署腳本 `import_pc02_bundle.ps1`（加密憑證包匯入，無硬編碼金鑰）與 `setup_pc02_autostart.ps1`（Windows 排程註冊腳本）。
+  - 更新 `.gitignore` 補上 `remote_worker.py.bak.*`，排除本機備份檔 `remote_worker.py.bak.20261215-132446-962`。
+- 實際執行驗證：
+  - PowerShell AST 檢查 `import_pc02_bundle.ps1`、`setup_pc02_autostart.ps1`：皆 0 語法錯誤，且無明文憑證／金鑰。
+  - `E:\TY_JARVIS\.venv\Scripts\python.exe -m unittest discover -s tests -v`：76/76 全部通過，`remote_worker.py --self-test` 全部 PASS。
+- 交接位置：
+  - `E:\TY_JARVIS`（分支 `main`，已推送至 `origin/main`）。
