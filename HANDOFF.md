@@ -1,81 +1,89 @@
-# TY-JARVIS Worker 交接
+# TY-JARVIS Worker 鈭斗
 
-- PC-01 的 Telegram Git 指令沿用既有群組與發送者白名單。用 `/git_status` 或 `@PC-01 /git_status` 查詢，用 `@PC-01 /sync_push <專案資料夾名稱>` 同步指定專案。
-- Antigravity CLI 回報失敗或額度錯誤時由 Codex 接續。專案原先乾淨、符合寫入模式且 Git 目的地可核對時，Worker 可在交接後自動提交並推送。PIPELINE 保留獨立驗收。
-- 驗證涵蓋指令權限、Git 盤點、CLI 失敗切換，以及使用暫存本機 Git 遠端模擬推送。正式 Telegram 群組的收發由群組帳號驗證。
+- PC-01 ??Telegram Git ?誘瘝輻?Ｘ?蝢斤????? `/git_status` ??`@PC-01 /git_status` ?亥岷嚗 `@PC-01 /sync_push <撠?鞈?憭曉?蝔?` ?郊??撠???
+- Antigravity CLI ?憭望???摨阡隤斗???Codex ?亦???獢??嗾瘛具泵?神?交芋撘? Git ?桃??啣?詨???Worker ?臬鈭斗敺??鈭支蒂?券IPELINE 靽??函?撽??
+- 撽?瘨菔??誘甈??it ?日??LI 憭望???嚗誑?蝙?冽摮璈?Git ?垢璅⊥?券迤撘?Telegram 蝢斤???潛蝢斤?撣唾?撽???
 
-## 任務歸屬與 Codex CLI
+## 隞餃?甇詨惇??Codex CLI
 
-- Worker 同時核對標題和內容中的目標標記。背景執行前會重新讀取任務，若等待期間已改派其他主機，便不領取。若設定 `MACHINE_ID`，請使它與該主機的 `DEVICE_NAME` 一致。
-- PC-01 用唯讀 stdin 請求重現 `gpt-6.2-sol` 的 HTTP 400，伺服器回報 `model_not_in_accessible_catalog`。PC-01 的本機模型改由 `JARVIS_CODEX_CLI_MODEL` 指定為帳號目錄內的 `gpt-5.6-luna`。PC-02 可依自己的登入帳號模型目錄設定。
-- Codex 繼續透過 stdin 收到多行提示，子程序採用環境變數允許清單。之後如遇 HTTP 400，經遮罩的完整 JSON 會寫到 `WORKSPACE/codex_http_400.json`。此前進入 REVIEW 的任務保留原狀。
+- Worker ???詨?璅??摰嫣葉?璅?閮??臬銵????啗??遙???亦?敺??歇?寞晷?嗡?銝餅?嚗噶銝??閮剖? `MACHINE_ID`嚗?雿踹??府銝餅???`DEVICE_NAME` 銝?氬?
+- PC-01 ?典霈 stdin 隢?? `gpt-6.2-sol` ??HTTP 400嚗撩?? `model_not_in_accessible_catalog`?C-01 ?璈芋???`JARVIS_CODEX_CLI_MODEL` ???箏董????`gpt-5.6-luna`?C-02 ?臭??芸楛??亙董?芋??身摰?
+- Codex 蝜潛??? stdin ?嗅憭??內嚗?蝔??∠?啣?霈?迂皜??敺???HTTP 400嚗??桃蔗????JSON ?神??`WORKSPACE/codex_http_400.json`?迨?脣 REVIEW ?遙???????
 
-## 自動任務複雜度分流與 429 降級
+## ?芸?隞餃?銴?摨血?瘚? 429 ??
 
-- 修改摘要：
-  - 新增 `complexity_router.py`：實作 `classify_task(prompt, target_files=None)` 依關鍵字（`重構`/`架構`/`3D`/`AutoCAD`/`Blender`/`SolidWorks`/`排查`/`多檔`/`設計`/`遷移`/`優化`）或檔案數 `> 2` 判為 `deep`（`[DEEP]`、`agy -p`/`codex exec`、`jarvis-deep`），其餘判為 `fast`（`[FAST]`、`gemini -p` Flash、`jarvis-fast`），並提供 `is_quota_error()`、`downgrade_on_quota()` 與 `format_tier_prefix()`。
-  - 新增 `litellm_config.yaml`（`jarvis-fast` → `gemini/gemini-2.5-flash`、`jarvis-deep` → `gemini/gemini-2.5-pro`，含 `fallbacks: [{"jarvis-deep": ["jarvis-fast"]}]`）與 Windows 背景啟動腳本 `start_litellm.ps1`（限定 loopback `127.0.0.1:4000`，從 `.env` 載入 `GEMINI_API_KEY` 且不輸出密鑰）。
-  - 整合至 `routing_rules.json`（新增 `complexity_routing` 區塊）、`.env.example`（補上非敏感分流設定項目）與 `remote_worker.py`（派發前自動呼叫 `classify_task()` 決定通道與模型參數、支援 `GEMINI` CLI 與 loopback LiteLLM、429 額度耗盡時自動降級至 `fast`、回報內容自動帶 `[FAST]` / `[DEEP]` 前綴；既有 Telegram 指令與 `/git_status`、`/sync_push` 未更動）。
-- 實際執行驗證：
-  - `C:\TY_JARVIS\.venv\Scripts\python.exe -m unittest discover -s tests -v`：70/70 全部通過（含新增 `tests/test_complexity_router.py` 7 項測試）。
-  - `C:\TY_JARVIS\.venv\Scripts\python.exe remote_worker.py --self-test`：全部 PASS。
-  - PowerShell AST 檢查 `start_litellm.ps1`：0 語法錯誤。
-- 待處理事項與交接位置：
-  - 本機專案目錄 `C:\TY_JARVIS`（分支 `main`），已提交並推送至 `origin/main`。
-  - 另一台主機同步後如需啟用可選通道，可於本機 `.env` 補上非敏感項目（`ENABLE_COMPLEXITY_ROUTER=true`、`JARVIS_GEMINI_EXE`、`ENABLE_LITELLM_ROUTER`、`LITELLM_BASE_URL`）。
+- 靽格??嚗?
+  - ?啣? `complexity_router.py`嚗祕雿?`classify_task(prompt, target_files=None)` 靘??萄?嚗??`/`?嗆?`/`3D`/`AutoCAD`/`Blender`/`SolidWorks`/`?`/`憭?`/`閮剛?`/`?瑞宏`/`?芸?`嚗?瑼???`> 2` ?斤 `deep`嚗[DEEP]`?agy -p`/`codex exec`?jarvis-deep`嚗??園??斤 `fast`嚗[FAST]`?gemini -p` Flash?jarvis-fast`嚗?銝行?靘?`is_quota_error()`?downgrade_on_quota()` ??`format_tier_prefix()`??
+  - ?啣? `litellm_config.yaml`嚗jarvis-fast` ??`gemini/gemini-2.5-flash`?jarvis-deep` ??`gemini/gemini-2.5-pro`嚗 `fallbacks: [{"jarvis-deep": ["jarvis-fast"]}]`嚗? Windows ????單 `start_litellm.ps1`嚗?摰?loopback `127.0.0.1:4000`嚗? `.env` 頛 `GEMINI_API_KEY` 銝?頛詨撖嚗?
+  - ?游???`routing_rules.json`嚗憓?`complexity_routing` ?憛??.env.example`嚗?銝?????閮剖??嚗? `remote_worker.py`嚗晷?澆??芸??澆 `classify_task()` 瘙箏????芋???詻??`GEMINI` CLI ??loopback LiteLLM??29 憿漲????蝝 `fast`???勗摰寡?葆 `[FAST]` / `[DEEP]` ?韌嚗??Telegram ?誘??`/git_status`?/sync_push` ?芣????
+- 撖阡??瑁?撽?嚗?
+  - `C:\TY_JARVIS\.venv\Scripts\python.exe -m unittest discover -s tests -v`嚗?0/70 ?券??嚗?啣? `tests/test_complexity_router.py` 7 ?葫閰佗???
+  - `C:\TY_JARVIS\.venv\Scripts\python.exe remote_worker.py --self-test`嚗??PASS??
+  - PowerShell AST 瑼Ｘ `start_litellm.ps1`嚗? 隤??航炊??
+- 敺?????鈭斗雿蔭嚗?
+  - ?祆?撠??桅? `C:\TY_JARVIS`嚗???`main`嚗?撌脫?鈭支蒂?券 `origin/main`??
+  - ?虫??唬蜓璈?甇亙?憒???舫??嚗?潭璈?`.env` 鋆??????殷?`ENABLE_COMPLEXITY_ROUTER=true`?JARVIS_GEMINI_EXE`?ENABLE_LITELLM_ROUTER`?LITELLM_BASE_URL`嚗?
 
-## Orca 架構導入與上游追蹤（Telegram 解耦、Worktree 隔離、統一 CLI Runner）
+## Orca ?嗆?撠??皜貉蕭頩歹?Telegram 閫?艾orktree ??絞銝 CLI Runner嚗?
 
-- 修改摘要：
-  - **解耦 Telegram Hub 與 Google Tasks 輪詢（[remote_worker.py](file:///c:/TY_JARVIS/remote_worker.py)）**：
-    - `--live` 模式改為先啟動 `TelegramCommandHub` 再連線 Google Tasks；遇到 HTTP 401/403 或 OAuth 失效時不再退出整個 Worker（不再中斷 Telegram 監聽），改以 `GoogleTasksResilienceController` 進入降級待命模式，發送限頻 Telegram 告警（預設冷卻 `TASKS_ALERT_COOLDOWN_SEC=1800` 秒）、維持自動 Git 同步，並定期重試至恢復後主動通知。
-    - `connect()` 刷新 OAuth token 後原子寫回 `token.json`，減少重啟反覆刷新。
-  - **Orca 式 Git Worktree 任務隔離（[worktree_manager.py](file:///c:/TY_JARVIS/worktree_manager.py)）**：
-    - 提供 `create_task_worktree` / `summarize_worktree_changes` / `cleanup_task_worktree` / `list_task_worktrees` / `prune_stale_worktrees`，並整合至 `remote_worker.prepare_workspace()`（由 `ENABLE_WORKTREE_ISOLATION=true` 或 `routing_rules.json` 的 `worktree_isolation.enabled` 控制），避免寫入類任務污染主工作目錄而卡住雙機自動 `git pull`。
-  - **統一 CLI Runner 抽象層（[cli_runner.py](file:///c:/TY_JARVIS/cli_runner.py)）**：
-    - 集中管理 `ANTIGRAVITY` / `CODEX` / `GEMINI` / `CLAUDE` 的指令建構、環境變數白名單過濾與錯誤分類（`quota_429`、`http_400`、`cli_denial`、`cli_failure`）。
-  - **Orca 上游更新解析工具（[orca_upstream_sync.py](file:///c:/TY_JARVIS/orca_upstream_sync.py)）**：
-    - 追蹤 `stablyai/orca` 與 `stablyai/orca-community-plugins` 的最新 commit 與 release，比對 `WORKSPACE/orca_upstream_state.json`，自動評分對 `TY-JARVIS-HUB` 各模組的效益（`HIGH`/`MEDIUM`/`LOW`），輸出 `WORKSPACE/orca_upstream_report.md` 並支援 `--notify-telegram` 推播摘要。
-  - 同步更新 `.env.example` 與 `routing_rules.json` 非敏感範本項目。
-- 實際執行驗證：
-  - `python -m unittest tests/test_orca_adoption.py -v`：4/4 全部通過。
-  - `python remote_worker.py --self-test`：全部 PASS。
-  - `python -m unittest discover -s tests -v`：執行完整 74 項測試確認。
-- 另一台主機 `.env` 可選補充項目（非敏感）：
+- 靽格??嚗?
+  - **閫??Telegram Hub ??Google Tasks 頛芾岷嚗remote_worker.py](file:///c:/TY_JARVIS/remote_worker.py)嚗?*嚗?
+    - `--live` 璅∪??寧????`TelegramCommandHub` ??? Google Tasks嚗???HTTP 401/403 ??OAuth 憭望?????箸??Worker嚗??葉??Telegram ??嚗??嫣誑 `GoogleTasksResilienceController` ?脣??敺璅∪?嚗????Telegram ?郎嚗?閮剖??`TASKS_ALERT_COOLDOWN_SEC=1800` 蝘??雁???Git ?郊嚗蒂摰??岫?單敺拙?銝餃????
+    - `connect()` ?瑟 OAuth token 敺?摮神??`token.json`嚗?撠???閬?啜?
+  - **Orca 撘?Git Worktree 隞餃??嚗worktree_manager.py](file:///c:/TY_JARVIS/worktree_manager.py)嚗?*嚗?
+    - ?? `create_task_worktree` / `summarize_worktree_changes` / `cleanup_task_worktree` / `list_task_worktrees` / `prune_stale_worktrees`嚗蒂?游???`remote_worker.prepare_workspace()`嚗 `ENABLE_WORKTREE_ISOLATION=true` ??`routing_rules.json` ??`worktree_isolation.enabled` ?批嚗??踹?撖怠憿遙?情?蜓撌乩??桅??雿?璈??`git pull`??
+  - **蝯曹? CLI Runner ?質情撅歹?[cli_runner.py](file:///c:/TY_JARVIS/cli_runner.py)嚗?*嚗?
+    - ?葉蝞∠? `ANTIGRAVITY` / `CODEX` / `GEMINI` / `CLAUDE` ??隞文遣瑽憓??貊??蕪?隤文?憿?`quota_429`?http_400`?cli_denial`?cli_failure`嚗?
+  - **Orca 銝虜?湔閫??撌亙嚗orca_upstream_sync.py](file:///c:/TY_JARVIS/orca_upstream_sync.py)嚗?*嚗?
+    - 餈質馱 `stablyai/orca` ??`stablyai/orca-community-plugins` ????commit ??release嚗?撠?`WORKSPACE/orca_upstream_state.json`嚗???? `TY-JARVIS-HUB` ?芋蝯???嚗HIGH`/`MEDIUM`/`LOW`嚗?頛詨 `WORKSPACE/orca_upstream_report.md` 銝行??`--notify-telegram` ?冽????
+  - ?郊?湔 `.env.example` ??`routing_rules.json` ?????祇??柴?
+- 撖阡??瑁?撽?嚗?
+  - `python -m unittest tests/test_orca_adoption.py -v`嚗?/4 ?券????
+  - `python remote_worker.py --self-test`嚗??PASS??
+  - `python -m unittest discover -s tests -v`嚗銵???74 ?葫閰衣Ⅱ隤?
+- ?虫??唬蜓璈?`.env` ?舫鋆??嚗???嚗?
   - `TASKS_ALERT_COOLDOWN_SEC=1800`
-  - `ENABLE_WORKTREE_ISOLATION=false`（如需啟用改為 `true`）
+  - `ENABLE_WORKTREE_ISOLATION=false`嚗????寧 `true`嚗?
   - `ORCA_UPSTREAM_REPOS="stablyai/orca,stablyai/orca-community-plugins"`
 
-## 背景 Worker 診斷日誌 (`WORKSPACE/worker.log`)
+## ? Worker 閮箸?亥? (`WORKSPACE/worker.log`)
 
-- 修改摘要：
-  - 於 `remote_worker.py` 新增 `worker_log()`（寫入 `WORKSPACE/worker.log`，經 `clean()` 遮罩任何金鑰／Token，超過 512 KB 自動輪替為 `worker.log.1`），記錄啟動、心跳跳過、Google Tasks 降級、輪詢例外退避、`REVIEW`、自動 Git 同步重載與 `STOP` 原因，避免 `pythonw.exe` 無視窗模式下無法追蹤停滯原因。
-  - 新增 `tests/test_worker_logging.py` 驗證遮罩與輪替。
-- 實際執行驗證：
-  - `E:\TY_JARVIS\.venv\Scripts\python.exe -m unittest discover -s tests -v`：75/75 全部通過。
-  - `E:\TY_JARVIS\.venv\Scripts\python.exe remote_worker.py --self-test`：全部 PASS。
-- 交接位置：
-  - 已提交並推送至 `origin/main`（不需額外設定 `.env` 變數，PC-01 將自動拉取並套用）。
+- 靽格??嚗?
+  - ??`remote_worker.py` ?啣? `worker_log()`嚗神??`WORKSPACE/worker.log`嚗? `clean()` ?桃蔗隞颱??嚗oken嚗???512 KB ?芸?頛芣??`worker.log.1`嚗?閮?????頝唾歲?oogle Tasks ???憚閰Ｖ?憭?踴REVIEW`???Git ?郊????`STOP` ??嚗??`pythonw.exe` ?∟?蝒芋撘??⊥?餈質馱?趙????
+  - ?啣? `tests/test_worker_logging.py` 撽??桃蔗?憚?踴?
+- 撖阡??瑁?撽?嚗?
+  - `E:\TY_JARVIS\.venv\Scripts\python.exe -m unittest discover -s tests -v`嚗?5/75 ?券????
+  - `E:\TY_JARVIS\.venv\Scripts\python.exe remote_worker.py --self-test`嚗??PASS??
+- 鈭斗雿蔭嚗?
+  - 撌脫?鈭支蒂?券 `origin/main`嚗??憿?閮剖? `.env` 霈嚗C-01 撠???蒂憟嚗?
 
-## 輪詢間隔調整為 1 小時 (3600s) 與 OAuth 治本說明
+## 頛芾岷??隤踵??1 撠? (3600s) ??OAuth 瘝餅隤芣?
 
-- 修改摘要：
-  - `remote_worker.py`：`POLL` 預設值調整為 `3600` 秒，並新增 `poll_interval_sec()` 讀取 `.env` 的 `POLL_INTERVAL_SEC`（預設 `3600`）。
-  - 主迴圈改以 `next_poll_ts` 控制 Google Tasks 輪詢與心跳頻率，睡眠改為短週期（最長 30 秒），確保自動 Git 同步（120 秒）與背景任務回收不會因 1 小時輪詢間隔而被阻塞。
-  - `.env.example` 同步更新 `HEARTBEAT_INTERVAL_SEC=3600`、`POLL_INTERVAL_SEC=3600`。
-- 實際執行驗證：
-  - `E:\TY_JARVIS\.venv\Scripts\python.exe -m unittest discover -s tests -v`：76/76 全部通過。
-  - `E:\TY_JARVIS\.venv\Scripts\python.exe remote_worker.py --self-test`：全部 PASS。
-- 待處理事項：
-  - 使用者需於 Google Cloud Console「OAuth 同意畫面」切換為「正式環境（In production）」以根除 7 天過期，並在過期主機執行 `remote_worker.py --authorize` 產生新 `token.json`。
+- 靽格??嚗?
+  - `remote_worker.py`嚗POLL` ?身?潸矽?渡 `3600` 蝘?銝行憓?`poll_interval_sec()` 霈??`.env` ??`POLL_INTERVAL_SEC`嚗?閮?`3600`嚗?
+  - 銝餉艘?隞?`next_poll_ts` ?批 Google Tasks 頛芾岷??頝喲???∠??寧?剝望?嚗???30 蝘?嚗Ⅱ靽??Git ?郊嚗?20 蝘????臭遙???嗡??? 1 撠?頛芾岷???◤?餃???
+  - `.env.example` ?郊?湔 `HEARTBEAT_INTERVAL_SEC=3600`?POLL_INTERVAL_SEC=3600`??
+- 撖阡??瑁?撽?嚗?
+  - `E:\TY_JARVIS\.venv\Scripts\python.exe -m unittest discover -s tests -v`嚗?6/76 ?券????
+  - `E:\TY_JARVIS\.venv\Scripts\python.exe remote_worker.py --self-test`嚗??PASS??
+- 敺?????
+  - 雿輻????Google Cloud Console?Auth ???恍????迤撘憓?In production嚗誑?寥 7 憭拚???銝血??銝餅??瑁? `remote_worker.py --authorize` ?Ｙ???`token.json`??
 
-## PC-02 部署腳本同步與備份檔忽略規則（2026-12-23）
+## PC-02 ?函蔡?單?郊??隞賣?敹賜閬?嚗?026-12-23嚗?
 
-- 修改摘要：
-  - 納入 PC-02 本機部署腳本 `import_pc02_bundle.ps1`（加密憑證包匯入，無硬編碼金鑰）與 `setup_pc02_autostart.ps1`（Windows 排程註冊腳本）。
-  - 更新 `.gitignore` 補上 `remote_worker.py.bak.*`，排除本機備份檔 `remote_worker.py.bak.20261215-132446-962`。
-- 實際執行驗證：
-  - PowerShell AST 檢查 `import_pc02_bundle.ps1`、`setup_pc02_autostart.ps1`：皆 0 語法錯誤，且無明文憑證／金鑰。
-  - `E:\TY_JARVIS\.venv\Scripts\python.exe -m unittest discover -s tests -v`：76/76 全部通過，`remote_worker.py --self-test` 全部 PASS。
-- 交接位置：
-  - `E:\TY_JARVIS`（分支 `main`，已推送至 `origin/main`）。
+- 靽格??嚗?
+  - 蝝 PC-02 ?祆??函蔡?單 `import_pc02_bundle.ps1`嚗?撖?霅??臬嚗蝖祉楊蝣潮??堆???`setup_pc02_autostart.ps1`嚗indows ??閮餃??單嚗?
+  - ?湔 `.gitignore` 鋆? `remote_worker.py.bak.*`嚗??斗璈?隞賣? `remote_worker.py.bak.20261215-132446-962`??
+- 撖阡??瑁?撽?嚗?
+  - PowerShell AST 瑼Ｘ `import_pc02_bundle.ps1`?setup_pc02_autostart.ps1`嚗? 0 隤??航炊嚗??⊥???霅????
+  - `E:\TY_JARVIS\.venv\Scripts\python.exe -m unittest discover -s tests -v`嚗?6/76 ?券??嚗remote_worker.py --self-test` ?券 PASS??
+- 鈭斗雿蔭嚗?
+  - `E:\TY_JARVIS`嚗???`main`嚗歇?券 `origin/main`嚗?
+---
+## 2026-12-23 PC-01 Google OAuth RefreshError 防洗版修復
+- **主機 / 代理**：PC-01 (ES001031202-NB3) / Antigravity
+- **問題診斷**：C:\TY_JARVIS\token.json（11:20 更新）於 12:20 Access Token 到期嘗試 Refresh 時觸發 Google OAuth RefreshError（Refresh Token 過期／遭撤銷）；而 GoogleTasksResilienceController 預設每 30 分鐘（1800s）重複推播相同 ERROR 警報至 Telegram。
+- **修改摘要**：
+  - emote_worker.py：新增 _is_manual_reauth_reason()，凡屬需人工重新授權類錯誤（RefreshError / DefaultCredentialsError / Google authorization required / 	oken.json missing），同一次降級週期僅推播 1 次 Telegram 警報（並附註 --authorize 修復指引），直到恢復連線後才重置，不再每 30 分鐘洗版。
+  - 	ests/test_orca_adoption.py：新增 	est_google_tasks_resilience_controller_suppresses_repeat_reauth_spam 單元測試。
+- **實測驗證**：py -m unittest tests/test_orca_adoption.py -v → **5/5 OK**；未更動亦未提交 .env、credentials.json、	oken.json。

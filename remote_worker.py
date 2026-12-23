@@ -2814,6 +2814,19 @@ def _is_google_tasks_access_error(exc):
     return False, ""
 
 
+def _is_manual_reauth_reason(reason):
+    text = str(reason or "")
+    return any(
+        marker in text
+        for marker in (
+            "RefreshError",
+            "DefaultCredentialsError",
+            "Google authorization required",
+            "token.json missing",
+        )
+    )
+
+
 class GoogleTasksResilienceController:
     """Orca-style bridge decoupling: keep Telegram Hub alive when Google Tasks is degraded."""
 
@@ -2831,6 +2844,7 @@ class GoogleTasksResilienceController:
         self.alerted_degraded = False
         self.last_alert_ts = None
         self.last_reason = ""
+        self.last_alert_reason = ""
         self.consecutive_failures = 0
 
     def record_failure(self, reason, device_name=None, now_ts=None):
@@ -2840,6 +2854,9 @@ class GoogleTasksResilienceController:
         self.last_reason = clean(str(reason or "Google Tasks unavailable"))[:160]
         if self.consecutive_failures < self.min_failures_to_alert:
             return False
+        needs_reauth = _is_manual_reauth_reason(self.last_reason)
+        if needs_reauth and self.alerted_degraded and self.last_alert_reason == self.last_reason:
+            return False
         should_notify = (
             self.last_alert_ts is None
             or (now - self.last_alert_ts) >= self.cooldown_sec
@@ -2847,14 +2864,22 @@ class GoogleTasksResilienceController:
         if should_notify:
             self.last_alert_ts = now
             self.alerted_degraded = True
+            self.last_alert_reason = self.last_reason
+            notes = (
+                f"原因：{self.last_reason}。"
+                "Telegram 指令監聽與自動 Git 同步維持在線，將定期自動重試恢復連線。"
+            )
+            if needs_reauth:
+                notes = (
+                    f"原因：{self.last_reason}（需人工重新授權：移開舊 token.json 後執行 "
+                    "python remote_worker.py --authorize）。"
+                    "Telegram 指令監聽與自動 Git 同步維持在線，恢復前不再重複推播。"
+                )
             self.notifier(
                 status="ERROR",
                 agent="GOOGLE_TASKS",
                 task_name="Google Tasks 連線降級（Telegram 維持運作）",
-                notes=(
-                    f"原因：{self.last_reason}。"
-                    "Telegram 指令監聽與自動 Git 同步維持在線，將定期自動重試恢復連線。"
-                ),
+                notes=notes,
                 device_name=device_name,
             )
             return True
@@ -2869,6 +2894,7 @@ class GoogleTasksResilienceController:
         self.alerted_degraded = False
         self.consecutive_failures = 0
         self.last_reason = ""
+        self.last_alert_reason = ""
         if not was_alerted:
             return False
         self.notifier(

@@ -70,6 +70,31 @@ class TestOrcaAdoption(unittest.TestCase):
         self.assertFalse(ctrl.record_recovery(device_name="PC-01"))
         self.assertEqual(len(events), 3)
 
+    def test_google_tasks_resilience_controller_suppresses_repeat_reauth_spam(self):
+        events = []
+
+        def fake_notify(**kwargs):
+            events.append(kwargs)
+
+        ctrl = remote_worker.GoogleTasksResilienceController(
+            cooldown_sec=600, min_failures_to_alert=2, notifier=fake_notify
+        )
+        reason = "Google OAuth RefreshError"
+        self.assertFalse(ctrl.record_failure(reason, device_name="PC-01", now_ts=100.0))
+        self.assertTrue(ctrl.record_failure(reason, device_name="PC-01", now_ts=200.0))
+        self.assertEqual(len(events), 1)
+        self.assertIn("--authorize", events[0]["notes"])
+
+        # Even after cooldown elapses, manual reauth error must NOT spam Telegram again
+        self.assertFalse(ctrl.record_failure(reason, device_name="PC-01", now_ts=5000.0))
+        self.assertFalse(ctrl.record_failure(reason, device_name="PC-01", now_ts=10000.0))
+        self.assertEqual(len(events), 1)
+
+        # Once recovered, DONE is sent and future reauth errors can alert once again
+        self.assertTrue(ctrl.record_recovery(device_name="PC-01"))
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[1]["status"], "DONE")
+
     def test_worktree_create_dirty_keep_and_clean_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
